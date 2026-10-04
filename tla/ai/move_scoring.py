@@ -32,8 +32,8 @@ from typing import Callable, Iterator
 from tla import movement
 from tla.ai import scoring
 from tla.ai.enemy_model import EnemyModel
-from tla.ai.tactics import action_value
-from tla.ai.task_force import TaskForce, sea_distance_field, sea_route_distance
+from tla.ai.tactics import action_value, secures_kill
+from tla.ai.task_force import TaskForce, group_power, sea_distance_field, sea_route_distance
 from tla.config import AiConfig
 from tla.game_state import GameState
 from tla.hexgrid import AxialCoord, distance, neighbors
@@ -81,6 +81,59 @@ _SCREENABLE_THREAT_KINDS = frozenset(
 )
 _CAPITAL_KINDS = frozenset({ShipKind.BATTLESHIP, ShipKind.CARRIER})
 _ESCORT_KINDS = frozenset({ShipKind.PATROL_BOAT, ShipKind.DESTROYER})
+# User's own design, an AI-internal concept only (no UI/user-visible
+# change): every force has one flagship -- a carrier if it has one, else
+# the highest-ranked kind present, in this descending order. _cohesion_
+# term measures separation against the flagship specifically now, not
+# whichever teammate happens to be nearest -- see that function's own
+# docstring for why "nearest neighbor" wasn't enough (a force could
+# fracture into tight sub-pairs that each satisfied cohesion locally
+# while drifting apart as a whole).
+_FLAGSHIP_PRIORITY: dict[ShipKind, int] = {
+    ShipKind.CARRIER: 0,
+    ShipKind.BATTLESHIP: 1,
+    ShipKind.CRUISER: 2,
+    ShipKind.DESTROYER: 3,
+    ShipKind.SUBMARINE: 4,
+    ShipKind.PATROL_BOAT: 5,
+}
+
+
+def _flagship(force: TaskForce, game_state: GameState) -> Ship | None:
+    """The force's own anchor ship this instant -- always recomputed
+    fresh from `force.member_ids`'s *current* living members (never
+    cached), so the flag automatically passes to the next-highest-ranked
+    survivor the moment the previous flagship is sunk, and automatically
+    passes back up to a newly-joined higher-ranked ship the moment it's
+    actually a member (recruitment's own radius/eligibility logic, e.g.
+    `AiConfig.task_force_recruit_radius`, already gates *that* -- this
+    only ever looks at whoever is already in `force.member_ids`). Ties
+    (same kind, shouldn't normally arise within one force) broken by id
+    for determinism. None if the force has no living members."""
+    members = [game_state.ships[i] for i in force.member_ids if i in game_state.ships]
+    if not members:
+        return None
+    return min(members, key=lambda s: (_FLAGSHIP_PRIORITY.get(s.kind, len(_FLAGSHIP_PRIORITY)), s.id))
+# _rearguard_term's own two roles -- deliberately separate from
+# _CAPITAL_KINDS/_ESCORT_KINDS above (used elsewhere for cohesion-bonus
+# and round-robin-priority purposes unrelated to this): the actual
+# front-line shield a carrier should stay behind can't include the
+# carrier itself, so "who to hide behind" and "who should be hiding" must
+# be two different sets once the carrier is one of the ships being kept
+# behind (see _rearguard_term's own docstring for why that's needed now).
+_FRONT_LINE_KINDS = frozenset({ShipKind.BATTLESHIP, ShipKind.CRUISER})
+_SCREENED_KINDS = frozenset({ShipKind.CARRIER, ShipKind.PATROL_BOAT, ShipKind.DESTROYER})
+# Flat, one-time penalty applied by _rearguard_term for being ahead of
+# the front line at all -- deliberately well above 1.0 (move_score_
+# goal_weight's own per-hex value) so breaking level with the screen in
+# the first place is a clear net loss rather than merely cancelling out
+# that hex's goal-progress gain; a tie wouldn't actually stop it. Not
+# graded by how far ahead -- see _rearguard_term's own docstring for why
+# a graded version ends up dragging an already-ahead ship all the way
+# back down to zero gap instead of just discouraging the initial break.
+# Picked by direct repro (a lone carrier/destroyer vs. its own front
+# line, see tests/test_ai_move_scoring.py), not yet self-play-tuned.
+_AHEAD_OF_SCREEN_PENALTY_SCALE = 3.0
 
 
 def _goal_progress_term(destination: AxialCoord, goal_field: dict[AxialCoord, int] | None) -> float:
@@ -90,10 +143,36 @@ def _goal_progress_term(destination: AxialCoord, goal_field: dict[AxialCoord, in
 
 
 def _attack_term(ship: Ship, destination: AxialCoord, game_state: GameState, ai_config: AiConfig) -> float:
+    """`action_value` for attacking `target`, minus an extra penalty when
+    this attack wouldn't actually finish `target` off this turn
+    (`tactics.secures_kill`) -- `action_value`'s own 0.0 for a declined,
+    not-worth-it tie is right for a true stalemate (neither side can
+    hurt the other at all), but wrong for an active exchange that merely
+    ties in rounds-to-kill: real HP is still spent on both sides for no
+    strategic gain. User's own standing rule, confirmed directly: "if
+    you're just attacking to reduce hit points you might as well wait
+    for the enemy to come to you." Real example (game72 turn 3): a
+    carrier attacked a surfaced submarine in a declined tie -- action_
+    value exactly 0, no deterrent at all -- taking a real -4 HP for a
+    real -2 dealt. The penalty is the attacker's own certain damage taken
+    this round, weighted by its own replacement value (same `cost` +
+    `carrier_assist_value` framing `_exposure_term` already uses) -- so a
+    cheap ship baiting a strong one (the user's own "first ship attacks,
+    gets sunk as planned, second finishes it" tactic) still barely costs
+    anything here, while a valuable carrier doing the same costs a lot.
+    Does not affect `secure_kills_pass`/`decide_battle` -- both are
+    untouched, and still decide once a fight is already underway; this
+    only shapes whether to *start* one as an ordinary move."""
     target = game_state.ship_at(destination)
     if target is None or target.owner == ship.owner:
         return 0.0
-    return action_value(ship, target, game_state, ai_config)
+    value = action_value(ship, target, game_state, ai_config)
+    if not secures_kill(ship, target, game_state):
+        own_stats = game_state.config.ship_stats.stats[ship.kind]
+        own_value = own_stats.cost + (ai_config.carrier_assist_value if ship.kind == ShipKind.CARRIER else 0.0)
+        damage_taken = scoring.effective_damage(target, ship, target.position, game_state)
+        value -= damage_taken * own_value
+    return value
 
 
 def _screen_term(
@@ -147,20 +226,24 @@ def _cohesion_term(
     ai_config: AiConfig,
 ) -> float:
     """Penalty for drifting beyond `task_force_max_separation` from the
-    nearest other living force member, plus a smaller bonus for staying
-    within `CombatConfig.ac_bonus_radius` of a friendly carrier -- the
-    same two distance concepts `_cohesion_destination`/`_carrier_bonus_
-    cohesion_destination` enforce as hard corrections today, here just
-    graded scoring terms instead."""
-    others = [
-        game_state.ships[i].position
-        for i in force.member_ids
-        if i in game_state.ships and i != ship.id
-    ]
+    force's own flagship (see `_flagship`), plus a smaller bonus for
+    staying within `CombatConfig.ac_bonus_radius` of a friendly carrier.
+
+    Used to measure against whichever *teammate* happened to be nearest,
+    not a single shared anchor -- found via self-play review (game73
+    turn 2) to let a 6-ship force silently fracture into three tight
+    pairs (a battleship+submarine duo, a cruiser+destroyer duo, a
+    carrier+patrol-boat duo), each exactly 1 hex apart internally and so
+    each individually satisfying the old "nearest neighbor" check, while
+    the pairs themselves drifted 4 hexes apart from each other -- nothing
+    in that formulation could ever detect the force splitting as a
+    whole, only whether each ship personally had *some* neighbor close
+    by. The flagship itself always scores 0 penalty here -- it's the
+    anchor, not something that can be distant from itself."""
+    flagship = _flagship(force, game_state)
     penalty = 0.0
-    if others and ai_config.task_force_max_separation is not None:
-        nearest = min(distance(destination, p) for p in others)
-        penalty = -max(0.0, nearest - ai_config.task_force_max_separation)
+    if flagship is not None and flagship.id != ship.id and ai_config.task_force_max_separation is not None:
+        penalty = -max(0.0, distance(destination, flagship.position) - ai_config.task_force_max_separation)
     bonus = 0.0
     carriers = [
         game_state.ships[i].position
@@ -174,10 +257,43 @@ def _cohesion_term(
     return penalty + bonus
 
 
+def _outmatch_fraction(own_hp: float, own_damage: float, threat_hp: float, threat_damage: float) -> float:
+    """0.0-1.0: how much of the believed exposure at a hex should actually
+    count, given the force's own current combined strength against the
+    believed threat there -- same naive "rounds to kill" comparison
+    `tla.ai.task_force.outmatched` already uses for the force-level
+    retreat decision (`own_hp/threat_damage` vs. `threat_hp/own_damage`),
+    but as a smooth fraction feeding a per-hex score rather than a single
+    stance's binary trip, and without `outmatched`'s own `ceil`/`margin`
+    (those exist to avoid a one-shot decision flapping right at a
+    threshold -- not a concern for a continuous score). 0 when the force
+    isn't outmatched at all -- it would kill the threat at least as fast
+    as the threat would kill it, so a close or even favorable fight
+    shouldn't discourage holding or advancing -- rising smoothly toward 1
+    as the mismatch grows severe. Exists because `_exposure_term` used to
+    apply its full penalty regardless of whether the fight actually
+    looked winnable, which let a single ship quietly back a force away
+    from a roughly even fight one hex at a time, with no real retreat
+    decision (`Strategy.RETREAT`/`force.retreating`) ever made -- found
+    via self-play review (game70, turn 6: an 8-ship force facing a
+    roughly-even enemy TF drifted backward for 6 straight turns under
+    nominal ADVANCE)."""
+    if threat_damage <= 0 or threat_hp <= 0:
+        return 0.0  # no real threat here regardless of our own strength
+    if own_damage <= 0:
+        return 1.0  # can't fight back at all -- full exposure applies
+    we_die_in = own_hp / threat_damage
+    they_die_in = threat_hp / own_damage
+    if we_die_in >= they_die_in:
+        return 0.0  # we'd win or draw this toe-to-toe race, naively
+    return 1.0 - we_die_in / they_die_in
+
+
 def _exposure_term(
     ship: Ship,
     destination: AxialCoord,
     game_state: GameState,
+    force: TaskForce,
     model: EnemyModel,
     ai_config: AiConfig,
 ) -> float:
@@ -191,7 +307,9 @@ def _exposure_term(
     move even before it's actually sighted. This is the uniform version
     of "risking the carrier should lower the score": every ship's own
     exposure is weighted by its own value, a carrier is not a special
-    case.
+    case. Discounted by `_outmatch_fraction` -- see that function's own
+    docstring for why a close or favorable fight shouldn't drive this at
+    all, only a real mismatch should.
 
     If `destination` is itself an attack (enemy-occupied), two corrections
     account for what the attack's own outcome does to `ship`'s survival --
@@ -221,10 +339,35 @@ def _exposure_term(
         if score == 0 and scoring.worth_a_tie(ship, target, game_state):
             return 0.0  # ship dies in this same engagement -- no future to protect
 
-    _hp, believed_damage = model.expected_strength_near(destination, ai_config.move_score_sub_threat_radius)
+    believed_hp, believed_damage = model.expected_strength_near(destination, ai_config.move_score_sub_threat_radius)
     if is_enemy_attack:
         target_stats = game_state.config.ship_stats.stats[target.kind]
         believed_damage = max(0.0, believed_damage - target_stats.damage)
+
+    # Narrowed to members actually near `destination` (always including
+    # `ship` itself, win or lose) -- the same backup-narrowing `tla.ai.
+    # policy._favorable_attack`/`is_outmatched_by_target_support` already
+    # established (game64 turn 5: a battleship detached alone into a
+    # 9-ship concentration because its whole force's *aggregate* power
+    # looked sufficient, even though only that one battleship was
+    # actually anywhere near the fight). Using the whole force
+    # unconditionally here had the identical failure mode on the
+    # exposure side: a ship could read itself as well-backed purely
+    # because a teammate far away (a carrier hanging back at port, say)
+    # was strong on paper, regardless of whether that teammate could
+    # possibly help in this specific fight -- found via self-play review
+    # (game75): individual ships reached conflicting conclusions about
+    # the same local threat because each one's own "am I backed up"
+    # check counted the same distant, uninvolved force-mates.
+    nearby_members = [
+        game_state.ships[i]
+        for i in force.member_ids
+        if i in game_state.ships
+        and (i == ship.id or distance(game_state.ships[i].position, destination) <= ai_config.task_force_threat_radius)
+    ]
+    own_hp, own_damage = group_power(nearby_members, game_state)
+    believed_damage *= _outmatch_fraction(own_hp, own_damage, believed_hp, believed_damage)
+
     stats = game_state.config.ship_stats.stats[ship.kind]
     value = stats.cost + (ai_config.carrier_assist_value if ship.kind == ShipKind.CARRIER else 0.0)
     raw_exposure = believed_damage * value
@@ -267,26 +410,56 @@ def _rearguard_term(
     game_state: GameState,
     force: TaskForce,
     goal_field: dict[AxialCoord, int] | None,
+    ai_config: AiConfig,
 ) -> float:
-    """Small bonus for a destroyer/patrol boat ending behind the force's
-    rearmost capital ship (by sea-route progress toward the goal) --
-    graded version of `_rearguard_target`'s hard "trail behind" target:
-    0 if `ship` isn't an escort kind, there's no living capital ship, or
-    `destination` would actually be ahead of the rearmost one; otherwise
-    higher the closer `destination` sits to that rearmost ship."""
-    if ship.kind not in _ESCORT_KINDS or goal_field is None:
+    """For a carrier/destroyer/patrol boat (`_SCREENED_KINDS`): a flat,
+    one-time penalty for ending *ahead* of the force's rearmost
+    front-line ship (`_FRONT_LINE_KINDS` -- battleship/cruiser, the
+    actual shield; deliberately not `_CAPITAL_KINDS`, which still
+    includes carrier -- see that constant's own comment) by sea-route
+    progress toward the goal; 0 at or behind it. 0 unconditionally if
+    `ship` isn't a screened kind, there's no living front-line ship, or
+    `goal_field` is None.
+
+    Deliberately flat, not graded by how far ahead -- a graded version
+    (scaled by the gap, even capped) makes *every* hex of closing an
+    existing gap worth more (`_AHEAD_OF_SCREEN_PENALTY_SCALE` x this
+    weight) than the `_goal_progress_term` hex it costs to do so,
+    which doesn't just stop the gap from growing, it actively drags the
+    screened ship all the way down to zero gap -- i.e. onto the
+    front-line ship's own position -- even when nothing but the
+    reference itself is the problem. Found via self-play review
+    (game74/75/77): a carrier walked itself all the way back into its
+    own port for several turns straight, with no threat anywhere near
+    that port, solely because the rearmost reference it was measured
+    against (repeatedly, a straggler stuck for its own unrelated reason
+    -- a brand-new recruit still at its spawn point, a tied-up
+    battleship) never caught up, and closing the gap toward it kept
+    outscoring every hex of real progress. User's own standing rule,
+    given directly: "there's no reason for the AI to leave CV4 at the
+    port ... bringing more ships to the potential battle will help." A
+    flat penalty still makes breaking *level* with the front line in
+    the first place a clear loss (deterring the original game72/73
+    "carrier dashes out alone" case this term exists for at all), but
+    once a screened ship is already ahead for whatever reason, it has
+    nothing further to gain by retreating -- goal progress, exposure,
+    and cohesion (toward the flagship, not this reference) are free to
+    decide the rest on their own terms, same as for any other ship."""
+    if ship.kind not in _SCREENED_KINDS or goal_field is None:
         return 0.0
-    capital_ships = [
+    front_line = [
         game_state.ships[i]
         for i in force.member_ids
-        if i in game_state.ships and game_state.ships[i].kind in _CAPITAL_KINDS
+        if i in game_state.ships and game_state.ships[i].kind in _FRONT_LINE_KINDS
     ]
-    if not capital_ships:
+    if not front_line:
         return 0.0
-    rearmost = max(capital_ships, key=lambda s: (sea_route_distance(goal_field, s.position), s.id))
-    if sea_route_distance(goal_field, destination) < sea_route_distance(goal_field, rearmost.position):
-        return 0.0  # would be ahead of the rearmost capital ship -- no bonus
-    return -float(distance(destination, rearmost.position))
+    rearmost = max(front_line, key=lambda s: (sea_route_distance(goal_field, s.position), s.id))
+    rearmost_dist = sea_route_distance(goal_field, rearmost.position)
+    dest_dist = sea_route_distance(goal_field, destination)
+    if dest_dist >= rearmost_dist:
+        return 0.0  # at or behind the screen -- fine; cohesion (toward the flagship) handles staying with the group
+    return -_AHEAD_OF_SCREEN_PENALTY_SCALE
 
 
 def score_move(
@@ -312,9 +485,9 @@ def score_move(
         + ai_config.move_score_attack_weight * _attack_term(ship, destination, game_state, ai_config)
         + ai_config.move_score_screen_weight * _screen_term(ship, destination, game_state, force, visible_enemies)
         + ai_config.move_score_cohesion_weight * _cohesion_term(ship, destination, game_state, force, ai_config)
-        + ai_config.move_score_exposure_weight * _exposure_term(ship, destination, game_state, model, ai_config)
+        + ai_config.move_score_exposure_weight * _exposure_term(ship, destination, game_state, force, model, ai_config)
         + ai_config.move_score_vision_weight * _vision_term(ship, destination, model, ai_config)
-        + ai_config.move_score_rearguard_weight * _rearguard_term(ship, destination, game_state, force, goal_field)
+        + ai_config.move_score_rearguard_weight * _rearguard_term(ship, destination, game_state, force, goal_field, ai_config)
     )
 
 
@@ -465,20 +638,29 @@ def _plan_moves(
     resolution_order: list[int] = []
 
     def _step_aside(sid: int) -> bool:
-        """Forces `sid` one step toward the force's own goal, bypassing
-        `score_move` entirely, when it's blocking a higher-priority
-        (earlier-round-robin) member that's already decided its own best
-        move runs through `sid`'s current hex. The previous behaviour
-        (`resolve(sid)` -- the blocker's own full scoring-based decision)
-        let a blocker that was already scoring well right where it stood
-        veto the ship behind it forever: if staying scored at least as
-        well as any open neighbor for `sid` itself, it would never budge,
-        and nothing forced it to -- found via self-play (seed 1,
-        configs/dev_scored.json vs itself never reaching a winner in 1000
-        turns; battle_log and ship counts both went flat around turn 200,
-        capital ships included). Escorts exist to serve the formation's
-        advance, not to independently veto it, so clearing the way takes
-        priority over `sid`'s own preference. Returns whether `sid`
+        """Forces `sid` one step aside -- to whichever open neighbor its
+        own `score_move` ranks best, but *unconditionally* taking one
+        (never comparing against staying, unlike the ordinary walk below)
+        -- when it's blocking a higher-priority (earlier-round-robin)
+        member that's already decided its own best move runs through
+        `sid`'s current hex. The previous behaviour (`resolve(sid)` -- the
+        blocker's own full scoring-based decision, requiring a *strict*
+        improvement over staying) let a blocker that was already scoring
+        well right where it stood veto the ship behind it forever -- found
+        via self-play (seed 1, configs/dev_scored.json vs itself never
+        reaching a winner in 1000 turns; battle_log and ship counts both
+        went flat around turn 200, capital ships included). Escorts exist
+        to serve the formation's advance, not to independently veto it, so
+        clearing the way takes priority over `sid` simply staying put --
+        but *which* open neighbor it steps to should still be `sid`'s own
+        best available choice (e.g. `_rearguard_term`-aware -- a carrier
+        getting bumped from behind by its own catching-up battleship
+        should still prefer falling back closer to it, not getting shoved
+        further ahead by always greedily minimizing goal distance, which
+        is what this used to do and is exactly what let a bumped carrier
+        stay perpetually out in front of its own screen no matter how
+        steep `_AHEAD_OF_SCREEN_PENALTY_SCALE` got -- found via direct
+        repro, see tests/test_ai_move_scoring.py). Returns whether `sid`
         actually moved (False if out of movement or boxed in itself --
         the caller falls back to today's "genuinely stuck" handling)."""
         ship = game_state.ships[sid]
@@ -492,7 +674,14 @@ def _plan_moves(
         ]
         if not open_candidates:
             return False
-        best_n = min(open_candidates, key=lambda n: (sea_route_distance(goal_field, n), n))
+        best_n = max(
+            open_candidates,
+            key=lambda n: (
+                score_move(ship, n, game_state, force, visible_enemies, model, goal_field, ai_config),
+                -sea_route_distance(goal_field, n),
+                n,
+            ),
+        )
         ship.position = best_n
         ship.movement_remaining -= 1
         first_step_taken[sid] = True
@@ -534,9 +723,32 @@ def _plan_moves(
                 (n, score_move(ship, n, game_state, force, visible_enemies, model, goal_field, ai_config))
                 for n in open_candidates
             ]
-            best_n, best_s = max(scored, key=lambda p: (p[1], p[0])) if scored else (None, None)
+            # Tie-break toward whichever candidate makes real sea-route
+            # progress -- see the acceptance check just below for why a
+            # pure tie needs this to ever actually move anyone.
+            progress_key = (lambda n: -sea_route_distance(goal_field, n)) if goal_field is not None else (lambda n: 0)
+            best_n, best_s = max(scored, key=lambda p: (p[1], progress_key(p[0]), p[0])) if scored else (None, None)
 
-            if best_n is not None and best_s > best_score[sid]:
+            # A strict improvement always qualifies, same as before. An
+            # exact *tie* with the current best now also qualifies if it
+            # makes real progress toward the goal -- otherwise two
+            # separate, unrelated flat ties (one ship's goal-progress
+            # exactly cancelling another term's own flat credit) can
+            # mutually deadlock a whole force with no blocking relation
+            # between them at all, so _step_aside never even engages
+            # (found via self-play review, game74: a cruiser's advance
+            # exactly tied against losing CombatConfig.ac_bonus_radius
+            # proximity to its own carrier, while the carrier's own
+            # _rearguard_term measured its gap against that same, now
+            # permanently-stuck cruiser -- each straightforwardly
+            # deadlocked the other, forever, with neither strictly
+            # "blocking" the other's hex at all).
+            is_progress = (
+                best_n is not None
+                and goal_field is not None
+                and sea_route_distance(goal_field, best_n) < sea_route_distance(goal_field, ship.position)
+            )
+            if best_n is not None and (best_s > best_score[sid] or (best_s == best_score[sid] and is_progress)):
                 ship.position = best_n
                 ship.movement_remaining -= 1
                 first_step_taken[sid] = True

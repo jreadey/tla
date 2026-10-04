@@ -38,3 +38,12 @@ addopts = "-m 'not slow'"
 markers = [
     "slow: full self-play games / large map-generation sweeps -- run explicitly (`pytest -m slow`), not on every edit",
 ]
+filterwarnings = [
+    # pyglet (arcade's dependency) warns whenever it doesn't recognize
+    # the exact FFmpeg build on the system's library path -- harmless
+    # noise (the versions it loaded are printed right in the message),
+    # not something this project can fix or is affected by. Shows up
+    # when any system/Homebrew FFmpeg install isn't one pyglet's own
+    # compatibility table has already seen.
+    "ignore:FFmpeg release version not found.*:UserWarning:pyglet.media.codecs",
+]

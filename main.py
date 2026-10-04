@@ -5,8 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import warnings
 from dataclasses import replace
 from pathlib import Path
+
+# pyglet (arcade's dependency) warns whenever it doesn't recognize the
+# exact FFmpeg build on the system's library path -- harmless noise (the
+# versions it loaded are printed right in the message), not something
+# this project can fix or is affected by. Filtered before importing
+# anything arcade-dependent, which is what actually triggers pyglet's
+# codec check.
+warnings.filterwarnings("ignore", message="FFmpeg release version not found.*", module="pyglet.media.codecs")
 
 from tla.config import Config
 from tla.game_state import new_game

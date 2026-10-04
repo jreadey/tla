@@ -1,5 +1,5 @@
 from tla.ai.enemy_model import EnemyModel
-from tla.ai.move_scoring import plan_force_movement_scored, score_move
+from tla.ai.move_scoring import _flagship, plan_force_movement_scored, score_move
 from tla.ai.tactics import action_value
 from tla.ai.task_force import GoalKind, TaskForce, TaskForceGoal, sea_distance_field
 from tla.board import Board
@@ -77,6 +77,49 @@ def test_score_move_attack_term_equals_action_value_at_an_enemy_hex():
     assert score == action_value(attacker, target, gs, gs.config.ai)
 
 
+def test_score_move_attack_term_penalizes_a_declined_tie_rather_than_staying_neutral():
+    # Regression test for a real self-play review finding (game72, turn
+    # 3): a carrier attacked a surfaced submarine in a declined tie
+    # (matchup_score == 0, worth_a_tie == False -- a cost-4 sub isn't
+    # worth losing a cost-10 carrier over) and took a real -4 HP for a
+    # real -2 dealt. action_value alone returns exactly 0 for this --
+    # correct for a true stalemate, but not a deterrent at all for an
+    # active, costly exchange that secures nothing. User's own standing
+    # rule, confirmed directly: "if you're just attacking to reduce hit
+    # points you might as well wait for the enemy to come to you."
+    board = _sea_board()
+    config = _config(ai=_zeroed_ai_config(move_score_attack_weight=1.0))
+    carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    sub = _ship(AxialCoord(1, 0), ShipKind.SUBMARINE, PLAYER_B, 2)
+    gs = _game_state(board, [carrier, sub], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(carrier, sub.position, gs, force, {2: sub}, model, None, gs.config.ai)
+
+    assert action_value(carrier, sub, gs, gs.config.ai) == 0.0  # confirms the declined tie itself is real
+    assert score < 0.0  # but the move score must still actively discourage it
+
+
+def test_score_move_attack_term_still_equals_action_value_when_a_kill_is_secured():
+    # The new penalty above must not touch the ordinary, already-tested
+    # case (test_score_move_attack_term_equals_action_value_at_an_enemy_hex)
+    # -- restated explicitly here as a direct secures_kill contrast against
+    # the declined-tie case right above, rather than relying on that older
+    # test alone to cover it.
+    board = _sea_board()
+    config = _config(ai=_zeroed_ai_config(move_score_attack_weight=1.0))
+    cruiser = _ship(AxialCoord(0, 0), ShipKind.CRUISER, PLAYER_A, 1)
+    weak_target = _ship(AxialCoord(1, 0), ShipKind.DESTROYER, PLAYER_B, 2, hp=2)
+    gs = _game_state(board, [cruiser, weak_target], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(cruiser, weak_target.position, gs, force, {2: weak_target}, model, None, gs.config.ai)
+
+    assert score == action_value(cruiser, weak_target, gs, gs.config.ai)
+
+
 def test_score_move_attack_term_is_zero_at_an_empty_hex():
     board = _sea_board()
     config = _config(ai=_zeroed_ai_config(move_score_attack_weight=1.0))
@@ -121,23 +164,100 @@ def test_score_move_prefers_a_securable_kill_over_screening_the_carrier():
     assert attack_score > screen_score
 
 
+# -- _flagship / score_move: cohesion ------------------------------------
+
+
+def test_flagship_prefers_a_carrier_over_every_other_kind():
+    board = _sea_board()
+    carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    battleship = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_A, 2)
+    gs = _game_state(board, [carrier, battleship])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2})
+
+    assert _flagship(force, gs).id == 1
+
+
+def test_flagship_falls_back_through_rank_order_as_higher_ranks_die():
+    # User's own design: CV > BB > CA > DD > SS > PB, and the flag passes
+    # to the next-highest-ranked survivor the instant a higher one is
+    # gone -- confirmed by removing ships from game_state.ships entirely
+    # (a real sinking), not just by varying which ids are *present*.
+    board = _sea_board()
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    cruiser = _ship(AxialCoord(1, 0), ShipKind.CRUISER, PLAYER_A, 2)
+    destroyer = _ship(AxialCoord(2, 0), ShipKind.DESTROYER, PLAYER_A, 3)
+    gs = _game_state(board, [battleship, cruiser, destroyer])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2, 3})
+
+    assert _flagship(force, gs).id == 1  # battleship -- highest rank present
+    del gs.ships[1]
+    assert _flagship(force, gs).id == 2  # cruiser -- next in line
+    del gs.ships[2]
+    assert _flagship(force, gs).id == 3  # destroyer -- last one standing
+
+
+def test_flagship_is_none_for_a_force_with_no_living_members():
+    board = _sea_board()
+    gs = _game_state(board, [])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2})
+
+    assert _flagship(force, gs) is None
+
+
+def test_cohesion_term_measures_against_the_flagship_not_the_nearest_teammate():
+    # Regression test for a real self-play review finding (game73 turn
+    # 2): a 6-ship force split into three tight pairs that each satisfied
+    # the old "nearest teammate" cohesion check internally while drifting
+    # apart from each other as a whole -- a battleship+submarine duo
+    # raced far ahead of the carrier, each one individually always within
+    # task_force_max_separation of its own partner. Here, a battleship
+    # sits right next to a submarine (distance 1 -- would fully satisfy
+    # the old nearest-neighbor check) but both are far from the carrier
+    # (the flagship) -- the battleship's cohesion score must still
+    # reflect that real distance, not the cheap nearby submarine.
+    board = _sea_board(radius=15)
+    config = _config(ai=_zeroed_ai_config(move_score_cohesion_weight=1.0, task_force_max_separation=4))
+    carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    battleship = _ship(AxialCoord(8, 0), ShipKind.BATTLESHIP, PLAYER_A, 2)
+    submarine = _ship(AxialCoord(9, 0), ShipKind.SUBMARINE, PLAYER_A, 3)  # right next to the battleship
+    gs = _game_state(board, [carrier, battleship, submarine], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2, 3})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(battleship, battleship.position, gs, force, {}, model, None, config.ai)
+
+    # 8 hexes from the carrier, 4 over the separation budget -- a real
+    # penalty, not the ~0 the old nearest-teammate (distance 1) check
+    # would have given it.
+    assert score == -4.0
+
+
 # -- score_move: exposure -----------------------------------------------
 
 
 def test_score_move_exposure_weighs_a_carrier_more_than_a_destroyer():
+    # Threat is a *pair* of battleships, not one -- with just one, this
+    # carrier+destroyer force isn't actually outmatched (see
+    # _outmatch_fraction), so exposure would be fully discounted to 0 for
+    # both ships and this comparison would trivially pass with nothing
+    # left to compare. Two makes the force genuinely overmatched, same as
+    # the comparison originally intended.
     board = _sea_board()
     config = _config(ai=_zeroed_ai_config(move_score_exposure_weight=1.0))
     carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
     destroyer = _ship(AxialCoord(0, 1), ShipKind.DESTROYER, PLAYER_A, 2)
     enemy_bb = _ship(AxialCoord(5, 0), ShipKind.BATTLESHIP, PLAYER_B, 3)
-    gs = _game_state(board, [carrier, destroyer, enemy_bb], config)
+    enemy_bb2 = _ship(AxialCoord(5, 1), ShipKind.BATTLESHIP, PLAYER_B, 4)
+    gs = _game_state(board, [carrier, destroyer, enemy_bb, enemy_bb2], config)
     force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2})
     model = EnemyModel(gs, PLAYER_A, PLAYER_B)
     model.observe_ship_state(3, ShipKind.BATTLESHIP, enemy_bb.position, enemy_bb.current_hp, gs)
+    model.observe_ship_state(4, ShipKind.BATTLESHIP, enemy_bb2.position, enemy_bb2.current_hp, gs)
     risky_hex = AxialCoord(4, 0)
 
-    carrier_score = score_move(carrier, risky_hex, gs, force, {3: enemy_bb}, model, None, gs.config.ai)
-    destroyer_score = score_move(destroyer, risky_hex, gs, force, {3: enemy_bb}, model, None, gs.config.ai)
+    visible = {3: enemy_bb, 4: enemy_bb2}
+    carrier_score = score_move(carrier, risky_hex, gs, force, visible, model, None, gs.config.ai)
+    destroyer_score = score_move(destroyer, risky_hex, gs, force, visible, model, None, gs.config.ai)
 
     assert carrier_score < destroyer_score  # same risk, but the carrier's own loss would cost more
 
@@ -229,11 +349,113 @@ def test_score_move_exposure_nets_against_the_value_secured_by_a_clean_win():
 
     score = score_move(sub, target.position, gs, force, {2: target, 3: bystander}, model, None, gs.config.ai)
 
-    # Raw exposure (bystander's damage(4) * submarine's cost(4)) is -16;
-    # netted against the value just secured, it should land at
-    # -(16 - secured), strictly better than the un-netted -16.
-    assert score == -(16.0 - secured)
+    # Raw exposure (bystander's damage(4) * submarine's cost(4)) would be
+    # -16 undiscounted -- but the lone submarine (hp 4, damage 4) is
+    # genuinely outmatched by the believed threat (both battleships' hp,
+    # 24, vs. its own damage), so _outmatch_fraction scales the bystander's
+    # damage down first: own dies-in = 4/4 = 1 round, threat dies-in =
+    # 24/4 = 6 rounds, fraction = 1 - 1/6 = 5/6. Then netted against the
+    # value just secured, same as before.
+    assert score == -((4.0 * (5 / 6)) * 4.0 - secured)
     assert score > -16.0
+
+
+def test_score_move_exposure_does_not_favor_retreating_from_a_roughly_even_fight():
+    # Regression test for a real self-play review finding (game70, turn
+    # 6: an 8-ship force facing a roughly-even enemy TF drifted backward
+    # for 6 straight turns under nominal ADVANCE, with force.retreating
+    # never set -- a genuine retreat decision never got made, exposure
+    # avoidance alone did it, one hex at a time). Real, un-zeroed default
+    # weights: a lone battleship (hp 12, damage 4) 3 hexes from an equally
+    # strong enemy battleship, with a goal straight ahead. Before
+    # _outmatch_fraction, stepping away from the threat (clearing its
+    # believed-exposure radius entirely) beat both staying and advancing
+    # -- confirmed directly against the pre-fix formula. Not actually
+    # outmatched here (even strength), so the fix should let advancing win.
+    board = _sea_board(radius=15)
+    config = _config(ai=AiConfig())  # real default weights
+    bb = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    enemy_bb = _ship(AxialCoord(3, 0), ShipKind.BATTLESHIP, PLAYER_B, 2)
+    gs = _game_state(board, [bb, enemy_bb], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(12, 0)))
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    model.observe_ship_state(2, ShipKind.BATTLESHIP, enemy_bb.position, enemy_bb.current_hp, gs)
+    field = sea_distance_field(gs, force.goal.target)
+
+    forward = score_move(bb, AxialCoord(1, 0), gs, force, {}, model, field, config.ai)
+    stay = score_move(bb, AxialCoord(0, 0), gs, force, {}, model, field, config.ai)
+    backward = score_move(bb, AxialCoord(-1, 0), gs, force, {}, model, field, config.ai)
+
+    assert forward > stay > backward
+
+
+def test_score_move_exposure_still_favors_retreating_when_truly_outmatched():
+    # Same shape as above, but 3 enemy battleships, not 1 -- genuinely
+    # outmatched this time, so _outmatch_fraction should barely discount
+    # the exposure penalty at all, and stepping away from the cluster
+    # should still clearly win. Confirms the fix discounts exposure by
+    # how the fight actually looks, rather than disabling retreat-like
+    # caution outright.
+    board = _sea_board(radius=15)
+    config = _config(ai=AiConfig())
+    bb = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    enemies = [
+        _ship(AxialCoord(3, 0), ShipKind.BATTLESHIP, PLAYER_B, 2),
+        _ship(AxialCoord(3, 1), ShipKind.BATTLESHIP, PLAYER_B, 3),
+        _ship(AxialCoord(2, -1), ShipKind.BATTLESHIP, PLAYER_B, 4),
+    ]
+    gs = _game_state(board, [bb, *enemies], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(12, 0)))
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    for enemy in enemies:
+        model.observe_ship_state(enemy.id, ShipKind.BATTLESHIP, enemy.position, enemy.current_hp, gs)
+    field = sea_distance_field(gs, force.goal.target)
+
+    forward = score_move(bb, AxialCoord(1, 0), gs, force, {}, model, field, config.ai)
+    stay = score_move(bb, AxialCoord(0, 0), gs, force, {}, model, field, config.ai)
+    backward = score_move(bb, AxialCoord(-1, 0), gs, force, {}, model, field, config.ai)
+
+    assert backward > stay > forward
+
+
+def test_score_move_exposure_outmatch_check_only_counts_nearby_backup():
+    # Regression test for a real self-play review finding (game75):
+    # individual ships in the same force reached contradictory
+    # conclusions about the same local threat, because each one's own
+    # "am I backed up" check (_outmatch_fraction) counted the *whole*
+    # force's aggregate strength, including teammates nowhere near the
+    # actual fight -- the identical failure mode `tla.ai.policy.
+    # _favorable_attack`'s own backup check already fixed for a
+    # different case (game64 turn 5: a battleship detached alone into a
+    # 9-ship concentration because its whole force's aggregate power
+    # looked sufficient). Here, a lone patrol boat is isolated right next
+    # to a battleship, while its own force's real muscle (three more
+    # battleships) sits far away, outside task_force_threat_radius of
+    # the fight. The whole-force aggregate is plenty strong on paper;
+    # the patrol boat alone is badly outmatched, and only the second
+    # reading is the one that actually matters here.
+    board = _sea_board(radius=15)
+    config = _config(ai=_zeroed_ai_config(move_score_exposure_weight=1.0, task_force_threat_radius=4))
+    patrol_boat = _ship(AxialCoord(0, 0), ShipKind.PATROL_BOAT, PLAYER_A, 1)
+    far_backup = [
+        _ship(AxialCoord(-10, 0), ShipKind.BATTLESHIP, PLAYER_A, 2),
+        _ship(AxialCoord(-10, 1), ShipKind.BATTLESHIP, PLAYER_A, 3),
+        _ship(AxialCoord(-11, 0), ShipKind.BATTLESHIP, PLAYER_A, 4),
+    ]
+    enemy = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_B, 5)
+    gs = _game_state(board, [patrol_boat, *far_backup, enemy], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2, 3, 4})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    model.observe_ship_state(5, ShipKind.BATTLESHIP, enemy.position, enemy.current_hp, gs)
+
+    score = score_move(patrol_boat, patrol_boat.position, gs, force, {}, model, None, config.ai)
+
+    # Raw exposure (enemy battleship's damage(4) * patrol boat's cost(1))
+    # is -4 undiscounted. The old whole-force check found this force not
+    # outmatched at all (three distant battleships inflate its own side's
+    # paper strength), discounting exposure to ~0 -- essentially no
+    # caution at all for a ship about to be alone against a battleship.
+    assert score < -3.0
 
 
 # -- score_move: vision -------------------------------------------------
@@ -269,6 +491,101 @@ def test_score_move_vision_term_is_suppressed_near_believed_submarine_mass():
 
     assert safe_score > 0.0
     assert risky_score == 0.0
+
+
+# -- score_move: rearguard -------------------------------------------------
+
+
+def test_rearguard_term_now_covers_a_carrier_not_just_destroyers_and_patrol_boats():
+    # Previously `_rearguard_term` applied only to _ESCORT_KINDS (destroyer,
+    # patrol boat) -- a carrier got exactly 0.0 regardless of position,
+    # meaning nothing in the score ever pulled it back toward its own
+    # front line. Real example (game72 turn 3): a carrier ran far ahead of
+    # its own battleship/cruiser and ended up alone next to an enemy
+    # submarine.
+    board = _sea_board(radius=15)  # goal is at q=12 -- must be reachable, not past the board edge
+    config = _config(ai=_zeroed_ai_config(move_score_rearguard_weight=1.0))
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    carrier = _ship(AxialCoord(3, 0), ShipKind.CARRIER, PLAYER_A, 2)  # already ahead of the battleship
+    gs = _game_state(board, [battleship, carrier], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}, goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(12, 0)))
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    field = sea_distance_field(gs, force.goal.target)
+
+    further_ahead = score_move(carrier, AxialCoord(4, 0), gs, force, {}, model, field, config.ai)
+    assert further_ahead != 0.0  # no longer silently excluded
+
+
+def test_rearguard_term_penalizes_breaking_level_but_not_each_further_hex():
+    # Being ahead of the rearmost front-line ship (_FRONT_LINE_KINDS --
+    # battleship/cruiser) used to return a plain 0.0 -- "no bonus," but
+    # also no objection, which left nothing to outweigh a single hex of
+    # _goal_progress_term, letting a destroyer or carrier wander ahead of
+    # its own screen one hex at a time with nothing actively saying not
+    # to. A *graded* penalty (scaled by how far ahead) fixed that, but
+    # overshot into a different bug: it made every further hex of
+    # *closing* an already-existing gap outscore the goal-progress hex it
+    # cost, dragging an already-ahead ship all the way back down to
+    # exactly level -- see _rearguard_term's own docstring (game74/75/77:
+    # a carrier walked itself back into its own port for several turns
+    # straight for exactly this reason). The fix is a flat, one-time
+    # penalty instead: breaking level with the front line costs
+    # something (first assertion), but a *second* ship's own best move,
+    # already ahead for its own unrelated reason, isn't penalized any
+    # further just for being even more ahead (second assertion) -- real
+    # progress toward goal is free to win once the initial break has
+    # already happened.
+    board = _sea_board(radius=15)  # goal is at q=12 -- must be reachable, not past the board edge
+    config = _config(ai=_zeroed_ai_config(move_score_goal_weight=1.0, move_score_rearguard_weight=1.0))
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    destroyer = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 2)
+    gs = _game_state(board, [battleship, destroyer], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}, goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(12, 0)))
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    field = sea_distance_field(gs, force.goal.target)
+
+    level = score_move(destroyer, AxialCoord(0, 0), gs, force, {}, model, field, config.ai)
+    one_ahead = score_move(destroyer, AxialCoord(1, 0), gs, force, {}, model, field, config.ai)
+    two_ahead = score_move(destroyer, AxialCoord(2, 0), gs, force, {}, model, field, config.ai)
+
+    assert one_ahead < level  # breaking level with the front line is a real loss
+    assert two_ahead > one_ahead  # but a second hex of real goal progress isn't penalized on top of that
+
+
+def test_rearguard_term_does_not_drag_an_already_far_ahead_ship_backward():
+    # Regression test for a real self-play review finding (game74/75/77):
+    # a carrier walked itself all the way back into its own port for
+    # several turns straight, with no actual threat anywhere near that
+    # port -- solely because the front-line reference it was measured
+    # against (a straggler stuck for its own unrelated reason: a
+    # brand-new recruit still at its spawn point, a tied-up battleship)
+    # never caught up, and every hex of closing that gap kept outscoring
+    # the goal-progress hex it cost (see _rearguard_term's own docstring
+    # for the graded-penalty version's exact failure mode). User's own
+    # standing rule, given directly: "there's no reason for the AI to
+    # leave CV4 at the port ... bringing more ships to the potential
+    # battle will help."
+    #
+    # Here the battleship (front-line reference) is stuck 10 sea-route
+    # hexes behind the carrier (destination) -- an extreme, already-large
+    # gap, not just the one-hex break the test above covers. Advancing
+    # one more hex should still score *better* than retreating one hex
+    # toward the battleship, since the flat rearguard penalty doesn't
+    # care how far ahead it already is, only whether it's ahead at all.
+    board = _sea_board(radius=15)
+    config = _config(ai=AiConfig(move_score_goal_weight=1.0, move_score_rearguard_weight=1.0, task_force_max_separation=4))
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    battleship.movement_remaining = 0  # stuck -- e.g. a brand-new recruit, or tied up by its own concerns
+    carrier = _ship(AxialCoord(10, 0), ShipKind.CARRIER, PLAYER_A, 2)  # already well ahead of the stuck battleship
+    gs = _game_state(board, [battleship, carrier], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}, goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(12, 0)))
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    field = sea_distance_field(gs, force.goal.target)
+
+    forward = score_move(carrier, AxialCoord(11, 0), gs, force, {}, model, field, config.ai)
+    backward = score_move(carrier, AxialCoord(9, 0), gs, force, {}, model, field, config.ai)
+
+    assert forward > backward
 
 
 # -- plan_force_movement_scored ------------------------------------------
@@ -345,6 +662,47 @@ def test_plan_force_movement_scored_keeps_a_fast_cheap_ship_with_the_pack():
     assert distance(gs.ships[1].position, gs.ships[2].position) <= gs.config.ai.task_force_max_separation
 
 
+def test_plan_force_movement_scored_breaks_an_unblocked_tie_toward_progress():
+    # Regression test for a real self-play review finding (game74): the
+    # whole force froze solid for 5+ turns, the carrier never leaving its
+    # own port at all (blocking production). Root cause: two *separate*,
+    # unrelated flat ties deadlocked each other with no blocking
+    # relationship between them at all, so _step_aside (which only ever
+    # engages when one ship's move is physically blocked by another)
+    # never got a chance to intervene. Reproduced here in its simplest,
+    # single-ship form: a cruiser sitting exactly at ac_bonus_radius from
+    # a stationary carrier (off to the side, not in its path at all --
+    # nothing here is blocked by anything) finds that advancing exactly
+    # ties staying, the same real tie `_step_aside`'s own test found
+    # (one hex of goal-progress exactly cancelling the carrier-bonus-
+    # proximity credit it would leave behind) -- except this time there's
+    # no blocker to force the issue, so the ordinary walk's old strict
+    # `>` requirement would leave it stuck forever.
+    board = _corridor_board()
+    config = _config(ai=AiConfig())  # real default weights, not zeroed
+    carrier = _ship(AxialCoord(-1, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    cruiser = _ship(AxialCoord(1, 0), ShipKind.CRUISER, PLAYER_A, 2)  # exactly ac_bonus_radius (2) from the carrier
+    carrier.movement_remaining = 0  # a pure stationary anchor -- nothing to interact with, just sits there
+    gs = _game_state(board, [carrier, cruiser], config)
+    force = TaskForce(
+        id=1, owner=PLAYER_A, member_ids={1, 2}, goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(9, 0))
+    )
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    field = sea_distance_field(gs, force.goal.target)
+    stay_score = score_move(cruiser, AxialCoord(1, 0), gs, force, {}, model, field, config.ai)
+    forward_score = score_move(cruiser, AxialCoord(2, 0), gs, force, {}, model, field, config.ai)
+    assert forward_score == stay_score  # confirms the tie is real, at the ships' starting positions
+
+    def apply_move(ship: Ship, destination: AxialCoord) -> None:
+        ship.position = destination
+        ship.movement_remaining = 0
+
+    list(plan_force_movement_scored(gs, PLAYER_A, force, model, gs.config.ai, lambda: {}, apply_move))
+
+    assert gs.ships[2].position.q > 1  # the cruiser actually advanced despite the tie
+
+
 def _corridor_board(length: int = 10) -> Board:
     """A sea lane exactly one hex wide -- the only way forward or back is
     straight along it, no diagonal detours available at all."""
@@ -402,7 +760,14 @@ def test_plan_force_movement_scored_steps_a_tied_escort_aside_anyway():
     # of its own score -- this confirms both that the tie is genuine (not
     # a mistaken setup) and that the escort moves anyway.
     board = _corridor_board()
-    config = _config(ai=AiConfig())  # real default weights, not zeroed
+    # Real default weights, not zeroed -- except move_score_rearguard_weight:
+    # a destroyer sitting ahead of the force's only battleship is exactly
+    # what AiConfig.scored_task_force_movement_enabled's own rearguard fix
+    # now actively penalizes (see _rearguard_term), which would otherwise
+    # throw off the precise tie this test is specifically about -- a
+    # different, unrelated mechanism, isolated out the same way this
+    # file's _zeroed_ai_config isolates a single term elsewhere.
+    config = _config(ai=AiConfig(move_score_rearguard_weight=0.0))
     carrier = _ship(AxialCoord(-1, 0), ShipKind.CARRIER, PLAYER_A, 1)
     battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 2)
     # Exactly ac_bonus_radius (2) from the carrier -- and directly in the
