@@ -94,9 +94,17 @@ ICON_ELEMENTS: dict[str, list] = {
     "end": [1, "bar", "bar"],
 }
 
-# Running combat tally, top-right -- see _compute_tally/_draw_tally.
+# Running combat tally, top-right -- see _compute_tally/_draw_tally. Wide
+# enough for a long game's worst-case line ("Player X: HP dealt 1234 / taken
+# 987    ships sunk 42 / lost 38" measures ~387px at TALLY_LINE_HEIGHT's own
+# font size -- hp_dealt/taken are cumulative for the whole game, so they can
+# get into 4 digits) plus TALLY_PADDING on both sides, with a little room to
+# spare -- the previous, narrower width let text run past the panel's own
+# right edge and off the window entirely (user report: "the right side is
+# getting cut off"). Anchored to the window's right edge (see _draw_tally),
+# so widening it is also what moves the text leftward, away from that edge.
 TALLY_BG_COLOR = (25, 25, 25, 200)
-TALLY_WIDTH = 320.0
+TALLY_WIDTH = 420.0
 TALLY_LINE_HEIGHT = 18.0
 TALLY_PADDING = 8.0
 TALLY_MARGIN = 10.0
@@ -381,7 +389,12 @@ def _record_label(record: dict) -> str:
 
 class ReplayView(arcade.View):
     def __init__(
-        self, records: list[dict], hex_size: float | None = None, belief_reader: "BeliefReader | None" = None
+        self,
+        records: list[dict],
+        hex_size: float | None = None,
+        belief_reader: "BeliefReader | None" = None,
+        *,
+        start_at_beginning: bool = False,
     ) -> None:
         super().__init__()
         if not records or records[0].get("type") != "initial":
@@ -422,8 +435,12 @@ class ReplayView(arcade.View):
         # Index into `records` -- defaults to the *last* record, so the
         # first thing shown is the whole game's paths end-to-end; Left/
         # Right step it one record at a time (see on_key_press). Also sets
-        # self.tally (see _set_cursor/_compute_tally).
-        self._set_cursor(len(records) - 1)
+        # self.tally (see _set_cursor/_compute_tally). `start_at_beginning`
+        # (the in-game "Review game?" prompt -- see tla.rendering.
+        # game_view.GameView._open_review) starts at the very first record
+        # instead, so stepping forward replays the whole game from the
+        # start rather than needing Home pressed first.
+        self._set_cursor(0 if start_at_beginning else len(records) - 1)
 
         # VCR-style auto-play: 0 = stopped, 1 = playing forward, -1 =
         # playing reverse -- see _set_play_direction/on_update. Any manual

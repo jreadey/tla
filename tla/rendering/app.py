@@ -73,7 +73,9 @@ def run(
     *,
     replay_path: str | None = None,
     enemy_belief_path: str | None = None,
+    log_enemy_beliefs: bool = False,
     seed: int | None = None,
+    show_help: bool = False,
 ) -> None:
     board = game_state.board
     natural_min_x, natural_min_y, natural_max_x, natural_max_y = board_pixel_bounds(
@@ -97,5 +99,14 @@ def run(
     # buttons) off-screen. Pyglet's own default placement centers correctly.
     window = arcade.Window(width, height, "tla - Navy Strategy", resizable=True)
     _disable_native_macos_fullscreen(window)
-    window.show_view(GameView(game_state, replay_path=replay_path, enemy_belief_path=enemy_belief_path, seed=seed))
+    window.show_view(
+        GameView(
+            game_state,
+            replay_path=replay_path,
+            enemy_belief_path=enemy_belief_path,
+            log_enemy_beliefs=log_enemy_beliefs,
+            seed=seed,
+            show_help=show_help,
+        )
+    )
     arcade.run()

@@ -30,6 +30,20 @@ each port's internal production-queue state, so a reconstructed
 `EnemyModel` can badly undercount a growing enemy fleet) -- logging it
 directly avoids that reconstruction entirely. Same opt-in shape as
 `task_forces`: omit for a human-only game or a caller that doesn't care.
+
+`write_half_turn`/`write_final` also optionally record each AI-controlled
+side's full `EnemyModel` belief (see `EnemyModel.belief_snapshot` and
+`tla.ai.policy.NaivePolicy.enemy_belief_snapshot_for`) -- every
+individually-tracked enemy ship's last known state, plus every remaining
+`KindPool`'s belief field. Same motivation as `posture` above, taken
+further: a replay review (game81, turn 3) found that even a *faithful*
+reconstruction from everything else in this log -- real board, real
+ships, real FOW-filtered visibility -- still had to guess at
+`_exposure_term`'s actual reading, because a freshly-built `EnemyModel`
+starts blind to anything not visible that exact turn, while the real one
+carries forward whatever it diffused from turns of not having seen the
+rest of the opponent's fleet. Logging the belief directly removes that
+guess entirely. Same opt-in shape as `task_forces`/`posture`.
 """
 
 from __future__ import annotations
@@ -146,6 +160,13 @@ def _posture_dict(posture: dict[PlayerId, dict]) -> dict:
     return {str(player): snapshot for player, snapshot in posture.items()}
 
 
+def _enemy_beliefs_dict(enemy_beliefs: dict[PlayerId, dict]) -> dict:
+    """`enemy_beliefs` is `{player: NaivePolicy.enemy_belief_snapshot_for(
+    player)}`, pre-filtered by the caller to drop `None` entries -- same
+    shape and same reasoning as `_posture_dict`."""
+    return {str(player): snapshot for player, snapshot in enemy_beliefs.items()}
+
+
 def _ports(game_state: GameState) -> list[dict]:
     return [_port_dict(tile) for tile in game_state.board.tiles.values() if tile.is_port]
 
@@ -170,23 +191,35 @@ def _task_force_dict(force: TaskForce) -> dict:
         "retreating": force.retreating,
         "retreat_turns": force.retreat_turns,
         "retreat_threat_power": list(force.retreat_threat_power) if force.retreat_threat_power else None,
+        "last_strategy": force.last_strategy,
+        "last_strategy_gate": force.last_strategy_gate,
+        "last_visible_threat": force.last_visible_threat,
+        "last_probable_threat": force.last_probable_threat,
     }
 
 
 class ReplayWriter:
-    """Writes one JSON object per line to `path`: an "initial" record, then
-    one "half_turn" record per player movement phase, then a single "final"
-    record once the game ends. Each write flushes immediately -- turn
-    frequency is low, and flushing means a crash mid-game doesn't lose the
-    log."""
+    """Builds one record per call -- an "initial" record, then one
+    "half_turn" record per player movement phase, then a single "final"
+    record once the game ends -- appending each to `self.records` in
+    memory. If `path` is given, each is also written as one JSON object
+    per line, flushed immediately (turn frequency is low, and flushing
+    means a crash mid-game doesn't lose the log); if `path` is None,
+    `self.records` is the only record of the game, never touching disk --
+    this is how tla.rendering.game_view.GameView's in-game "Review game?"
+    prompt (see `GameView._open_review`) can always replay the game that
+    was just played, whether or not --replay was passed."""
 
-    def __init__(self, path: str | Path) -> None:
-        self._file = open(path, "w")
+    def __init__(self, path: str | Path | None = None) -> None:
+        self._file = open(path, "w") if path is not None else None
+        self.records: list[dict] = []
         self.finalized = False
 
     def _write(self, record: dict) -> None:
-        self._file.write(json.dumps(record) + "\n")
-        self._file.flush()
+        self.records.append(record)
+        if self._file is not None:
+            self._file.write(json.dumps(record) + "\n")
+            self._file.flush()
 
     def write_initial(
         self, game_state: GameState, *, seed: int | None = None, belief_path: str | None = None
@@ -220,6 +253,7 @@ class ReplayWriter:
         player: PlayerId,
         task_forces: list[TaskForce] | None = None,
         posture: dict[PlayerId, dict] | None = None,
+        enemy_beliefs: dict[PlayerId, dict] | None = None,
     ) -> None:
         self._write(
             {
@@ -234,6 +268,7 @@ class ReplayWriter:
                 "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],
                 "task_forces": [_task_force_dict(f) for f in (task_forces or [])],
                 "posture": _posture_dict(posture or {}),
+                "enemy_beliefs": _enemy_beliefs_dict(enemy_beliefs or {}),
             }
         )
 
@@ -243,6 +278,7 @@ class ReplayWriter:
         *,
         task_forces: list[TaskForce] | None = None,
         posture: dict[PlayerId, dict] | None = None,
+        enemy_beliefs: dict[PlayerId, dict] | None = None,
     ) -> None:
         """No-op if already finalized -- safe to call speculatively (e.g.
         every frame once the winner is set) without writing duplicate
@@ -261,7 +297,9 @@ class ReplayWriter:
                 "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],
                 "task_forces": [_task_force_dict(f) for f in (task_forces or [])],
                 "posture": _posture_dict(posture or {}),
+                "enemy_beliefs": _enemy_beliefs_dict(enemy_beliefs or {}),
             }
         )
         self.finalized = True
-        self._file.close()
+        if self._file is not None:
+            self._file.close()

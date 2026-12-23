@@ -16,7 +16,15 @@ import random
 from tla.board import Board
 from tla.config import MapConfig, PortConfig
 from tla.elevation import ElevationGrid, Point, Segment, build_elevation_grid
-from tla.hexgrid import AxialCoord, axial_to_pixel, distance, neighbors, offset_to_axial, pixel_to_axial
+from tla.hexgrid import (
+    AxialCoord,
+    axial_to_offset,
+    axial_to_pixel,
+    distance,
+    neighbors,
+    offset_to_axial,
+    pixel_to_axial,
+)
 from tla.tile import PLAYER_A, PLAYER_B, Tile, TerrainType
 
 
@@ -28,17 +36,21 @@ def generate_map(
     attempt)`, so the whole sequence stays reproducible from `base_seed`
     alone) any candidate that fails any of the playability conditions
     checked by `_map_is_playable`: every sea hex belongs to one single
-    connected body of water, every port needs room to maneuver, the two
-    sides' territories need at least one route between them that a single
-    blockading ship can't fully choke off, there needs to be a real island
-    somewhere in the sea so at least one such route has a genuinely
-    distinct alternative (not just one shape every path is stuck inside),
-    and no sea hex may sit too far from either of those two routes -- see
-    `has_fully_connected_sea`/`_ports_have_sea_room`/`has_wide_enough_sea_
-    passage`/`has_non_homotopic_sea_paths`/`has_sea_route_coverage`.
-    Raises `RuntimeError` after `MapConfig.max_generation_attempts` straight
-    rejections -- the same "give up and tell the caller to adjust config"
-    contract `_place_ports` already uses for too few coastal tiles."""
+    connected body of water, every port needs room to maneuver, neither
+    side may have a port isolated from its own teammates by real sea-route
+    distance, the two sides' territories need at least one route between
+    them wide enough for a 2x2 formation of ships to occupy continuously
+    the whole way across (not just a route that survives losing any one
+    hex), there needs to be a real island somewhere in the sea so at least
+    one such route has a genuinely distinct alternative (not just one
+    shape every path is stuck inside), and no sea hex may sit too far from
+    either of those two routes -- see `has_fully_connected_sea`/`_ports_
+    have_sea_room`/`has_allied_ports_within_sea_range`/`has_wide_enough_
+    sea_passage`/`has_non_homotopic_sea_paths`/`has_sea_route_coverage`.
+    Raises `RuntimeError` after `MapConfig.max_generation_attempts`
+    straight rejections -- the same "give up and tell the caller to
+    adjust config" contract `_place_ports` already uses for too few
+    coastal tiles."""
     if seed is None:
         seed = map_config.seed if map_config.seed is not None else random.randrange(1_000_000)
     base_seed = seed
@@ -47,15 +59,20 @@ def generate_map(
         if _map_is_playable(board, map_config, port_config):
             return board
     max_route_distance = map_config.max_route_distance_fraction * max(map_config.width, map_config.height)
+    max_allied_distance = port_config.max_allied_port_sea_distance_fraction * max(map_config.width, map_config.height)
     raise RuntimeError(
         f"No playable map found in {map_config.max_generation_attempts} attempts from seed "
         f"{base_seed} -- the sea needs to be a single connected body of water, every port needs "
-        f">= {port_config.min_port_sea_neighbors} sea-hex neighbors, the two sides need at least "
-        "one route a single blockading ship can't fully cut, the sea needs at least one real "
-        f"island for routes to actually differ around, and no sea hex may sit more than "
-        f"{max_route_distance:.0f} hexes ({map_config.max_route_distance_fraction} of the longer map "
-        "dimension) from either resulting route. Adjust map size/shape config, "
-        "min_port_sea_neighbors, max_route_distance_fraction, or max_generation_attempts."
+        f">= {port_config.min_port_sea_neighbors} sea-hex neighbors, no two of one side's own "
+        f"ports may be more than {max_allied_distance:.0f} sea-route hexes apart "
+        f"({port_config.max_allied_port_sea_distance_fraction} of the longer map dimension), the "
+        "two sides need at least one route wide enough for a 2x2 block of hexes to occupy "
+        "continuously the whole way across, the sea needs at least one real island for routes to "
+        f"actually differ around, and no sea hex may sit more than {max_route_distance:.0f} hexes "
+        f"({map_config.max_route_distance_fraction} of the longer map dimension) from either "
+        "resulting route. Adjust map size/shape config, min_port_sea_neighbors, "
+        "max_allied_port_sea_distance_fraction, max_route_distance_fraction, or "
+        "max_generation_attempts."
     )
 
 
@@ -422,9 +439,9 @@ def _place_ports(board: Board, port_config: PortConfig, seed: int) -> None:
     seed_a = shuffled[0]
     seed_b = max(coastal_coords, key=lambda c: distance(c, seed_a))
 
-    cluster1 = _cluster_near(seed_a, coastal_coords, needed_per_player, port_config.min_port_spacing)
+    cluster1 = _cluster_near(seed_a, coastal_coords, needed_per_player, port_config.min_port_spacing, main_sea)
     remaining = [c for c in coastal_coords if c not in cluster1]
-    cluster2 = _cluster_near(seed_b, remaining, needed_per_player, port_config.min_port_spacing)
+    cluster2 = _cluster_near(seed_b, remaining, needed_per_player, port_config.min_port_spacing, main_sea)
 
     # Player A is on the west (smaller q) side of the map, Player B on the
     # east -- a stable, predictable left/right layout rather than whichever
@@ -450,11 +467,32 @@ def _place_ports(board: Board, port_config: PortConfig, seed: int) -> None:
 
 
 def _cluster_near(
-    anchor: AxialCoord, pool: list[AxialCoord], count: int, spacing: int
+    anchor: AxialCoord, pool: list[AxialCoord], count: int, spacing: int, main_sea: set[AxialCoord]
 ) -> list[AxialCoord]:
-    """Pick `count` hexes from `pool`, closest to `anchor` first, spread apart
-    by at least `spacing` where the pool allows it."""
-    by_distance = sorted(pool, key=lambda c: distance(c, anchor))
+    """Pick `count` hexes from `pool`, closest to `anchor` first -- by real
+    sea-route distance (see `_multi_source_sea_distance`), not plain hex
+    distance, so a port doesn't get clustered with one that looks close
+    "as the crow flies" but is actually a long way around by the only
+    sea route available (e.g. the far side of an island) -- exactly what
+    let one side end up with an isolated port in the user's own reported
+    game. `has_allied_ports_within_sea_range` is the hard guarantee this
+    is only a bias toward; falls back to plain hex distance if `anchor`
+    itself borders no sea at all (an edge case `_ports_have_sea_room`
+    would reject this candidate board for anyway, but `_place_ports` runs
+    before that check even gets a chance to). Still spread apart by at
+    least `spacing`, measured in plain hex distance as before -- that's
+    about not clustering a side's own ports too tightly on top of each
+    other, unrelated to the sea-route proximity this ranking is about."""
+    anchor_sea = {n for n in neighbors(anchor) if n in main_sea}
+    sea_distance = _multi_source_sea_distance(main_sea, anchor_sea) if anchor_sea else {}
+
+    def sort_key(c: AxialCoord) -> int:
+        if not sea_distance:
+            return distance(c, anchor)
+        candidate_sea = [n for n in neighbors(c) if n in sea_distance]
+        return min((sea_distance[n] for n in candidate_sea), default=10**9)
+
+    by_distance = sorted(pool, key=sort_key)
     chosen: list[AxialCoord] = []
     for coord in by_distance:
         if len(chosen) >= count:
@@ -471,19 +509,23 @@ def _map_is_playable(board: Board, map_config: MapConfig, port_config: PortConfi
     """The playability conditions a candidate map/port-placement must all
     pass, user-specified directly: (1) the sea is a single connected body
     of water, not several disconnected ones, (2) every port has room to
-    maneuver, not just a single blockadable doorway, (3) the two sides
-    aren't separated only by chokepoints a single ship can plug, (4)
-    there's a real choice of route between the sides, not just one region
-    of open water with a single topological "shape" every route is stuck
-    inside, and (5) no sea hex sits too far from wherever that choice of
-    route actually goes -- see `has_fully_connected_sea`/`_ports_have_sea_
-    room`/`has_wide_enough_sea_passage`/`has_non_homotopic_sea_paths`/
-    `has_sea_route_coverage`. Ordered roughly cheapest-first so a
-    thoroughly broken candidate is rejected before paying for the pricier
-    checks later in the chain."""
+    maneuver, not just a single blockadable doorway, (3) neither side has
+    a port isolated from its own teammates by real sea-route distance,
+    even if it looks close to them by plain hex distance, (4) the two
+    sides aren't separated only by a channel too narrow for a 2x2 block
+    of ships to occupy continuously the whole way across, (5) there's a
+    real choice of route between the sides, not just one region of open
+    water with a single topological "shape" every route is stuck inside,
+    and (6) no sea hex sits too far from wherever that choice of route
+    actually goes -- see `has_fully_connected_sea`/`_ports_have_sea_room`/
+    `has_allied_ports_within_sea_range`/`has_wide_enough_sea_passage`/
+    `has_non_homotopic_sea_paths`/`has_sea_route_coverage`. Ordered
+    roughly cheapest-first so a thoroughly broken candidate is rejected
+    before paying for the pricier checks later in the chain."""
     return (
         has_fully_connected_sea(board)
         and _ports_have_sea_room(board, port_config)
+        and has_allied_ports_within_sea_range(board, map_config, port_config)
         and has_wide_enough_sea_passage(board)
         and has_non_homotopic_sea_paths(board)
         and has_sea_route_coverage(board, map_config)
@@ -517,47 +559,184 @@ def _ports_have_sea_room(board: Board, port_config: PortConfig) -> bool:
     )
 
 
-def has_wide_enough_sea_passage(board: Board) -> bool:
-    """Whether Player A's ports stay sea-connected to Player B's ports no
-    matter which single sea hex is removed -- i.e. there's always some
-    surviving route between the two sides, so one blockading ship can
-    never fully cut naval movement between them. Equivalent to asking
-    whether the two sides are 2-vertex-connected in the sea-hex adjacency
-    graph; checked directly (try removing each sea hex in turn and see if
-    a source->sink route still exists for every one of them) rather than
-    via a dedicated min-cut algorithm, since the small board sizes here
-    make the brute-force version plenty fast and far simpler to get right.
+def has_allied_ports_within_sea_range(board: Board, map_config: MapConfig, port_config: PortConfig) -> bool:
+    """Whether every pair of a single player's own ports has a real
+    sea-route distance (not plain hex distance -- a port can sit close
+    to its teammates "as the crow flies" while actually being a long way
+    around by the only sea route available, e.g. the far side of an
+    island) within `PortConfig.max_allied_port_sea_distance_fraction` of
+    the longer map dimension. Without this, one side can end up with an
+    isolated port the enemy masses against long before reinforcements
+    could arrive by sea -- while the *other* side's ports all sit close
+    together by sea too, a lopsided advantage neither player chose (the
+    user's own reported game, which decided the outcome). `_cluster_near`
+    already biases placement toward real sea-route proximity for exactly
+    this reason; this is the hard guarantee/retry backstop for whenever
+    that bias still doesn't find a good enough placement.
 
-    False (map should be rejected) if the two sides aren't even connected
-    at all with nothing removed, which is the same failure by definition."""
+    True trivially if either side has only one port (nothing to be far
+    from) -- same reasoning as every other check here only ever compares
+    within `largest_sea_component`."""
     main_sea = largest_sea_component(board)
+    max_distance = port_config.max_allied_port_sea_distance_fraction * max(board.width, board.height)
+    for player in (PLAYER_A, PLAYER_B):
+        ports = board.ports_for(player)
+        for i, port in enumerate(ports[:-1]):
+            port_sea = {n for n in neighbors(port) if n in main_sea}
+            if not port_sea:
+                continue  # no sea room at all -- _ports_have_sea_room already rejects this
+            distance_from_port = _multi_source_sea_distance(main_sea, port_sea)
+            for other in ports[i + 1 :]:
+                other_sea = [n for n in neighbors(other) if n in distance_from_port]
+                if not other_sea:
+                    continue
+                if min(distance_from_port[n] for n in other_sea) > max_distance:
+                    return False
+    return True
+
+
+def has_wide_enough_sea_passage(board: Board) -> bool:
+    """Whether a hypothetical 2x2 formation of ships -- four hexes at
+    once, {(col, row), (col+1, row), (col, row+1), (col+1, row+1)} in the
+    same offset coordinates map generation itself uses (see
+    `offset_to_axial`) -- could get all the way from Player A's ports to
+    Player B's, sliding through a sequence of positions where every one
+    of the block's four hexes is sea and each position actually *overlaps*
+    the next (shares at least one hex -- see `_blocks_overlap`). Modeled
+    as a graph of every all-sea 2x2 block on the board (`_sea_2x2_
+    blocks`), connected by that overlap relation, then plain BFS from
+    blocks touching A's port-adjacent sea to blocks touching B's (a
+    separate, looser relation for that one step -- see `_blocks_touch` --
+    since a port itself is never part of any block, only adjacent to one).
+
+    Overlap, not mere adjacency, between consecutive blocks: two 2x2
+    patches that only share a single hex-to-hex *adjacency* with zero
+    actual overlap can each individually be a real patch of open water
+    while the "connection" between them is a single hex -- i.e. exactly
+    the one-hex-wide pinch this whole check exists to reject. An earlier
+    version of this function used adjacency-or-overlap (`_blocks_touch`)
+    for this same edge, which let a path sneak through a narrow strait
+    exactly that way -- a real generated map (configs/dev.json, seed
+    738573) had two otherwise-distant bodies of water connected only
+    corner-to-corner between two valid blocks, no genuine 2x2-wide seam
+    between them anywhere, caught by the user's own report. Requiring a
+    shared hex instead means the path is a genuine sequence of one-hex
+    translations, each continuously afloat the whole way.
+
+    Replaces an earlier, weaker check (surviving the removal of any single
+    sea hex, i.e. 2-vertex-connectivity) that could still pass a corridor
+    only two hexes wide along a zig-zag, diagonal seam -- never actually
+    wide enough for a solid 2x2 block to occupy continuously the whole way
+    across (user's own framing: avoid maps where it's too easy to define a
+    narrow channel).
+
+    False (map should be rejected) if the two sides aren't connected by
+    any such route at all, including when neither side's own port-
+    adjacent sea has room for a 2x2 block to start from."""
+    main_sea = largest_sea_component(board)
+    blocks = _sea_2x2_blocks(main_sea)
+    if not blocks:
+        return False
     ports_a = board.ports_for(PLAYER_A)
     ports_b = board.ports_for(PLAYER_B)
-    sources = {n for p in ports_a for n in neighbors(p) if n in main_sea}
-    sinks = {n for p in ports_b for n in neighbors(p) if n in main_sea}
+    port_sea_a = frozenset(n for p in ports_a for n in neighbors(p) if n in main_sea)
+    port_sea_b = frozenset(n for p in ports_b for n in neighbors(p) if n in main_sea)
+    sources = {anchor for anchor, hexes in blocks.items() if _blocks_touch(hexes, port_sea_a)}
+    sinks = {anchor for anchor, hexes in blocks.items() if _blocks_touch(hexes, port_sea_b)}
     if not sources or not sinks:
         return False
-    if not _sea_connected(main_sea, sources, sinks):
-        return False
-    return all(
-        _sea_connected(main_sea - {blocked}, sources - {blocked}, sinks - {blocked})
-        for blocked in main_sea
+    return _blocks_connected(blocks, sources, sinks)
+
+
+def _sea_2x2_blocks(main_sea: set[AxialCoord]) -> dict[AxialCoord, frozenset[AxialCoord]]:
+    """Every all-sea 2x2 block of hexes in `main_sea`, keyed by its own
+    "bottom-left" corner hex -- candidate anchors are every hex in
+    `main_sea` itself (not a col/row range over `Board.width`/`height`,
+    which a hand-built test board may not actually match -- see
+    `has_fully_connected_sea`'s own similar reliance on `board.tiles`
+    rather than its nominal dimensions)."""
+    blocks: dict[AxialCoord, frozenset[AxialCoord]] = {}
+    for coord in main_sea:
+        col, row = axial_to_offset(coord)
+        hexes = frozenset(_block_corner_hexes(col, row))
+        if hexes <= main_sea:
+            blocks[coord] = hexes
+    return blocks
+
+
+def _block_corner_hexes(col: int, row: int) -> tuple[AxialCoord, AxialCoord, AxialCoord, AxialCoord]:
+    """The four offset-coordinate hexes of a 2x2 block anchored at
+    `(col, row)`."""
+    return (
+        offset_to_axial(col, row),
+        offset_to_axial(col + 1, row),
+        offset_to_axial(col, row + 1),
+        offset_to_axial(col + 1, row + 1),
     )
 
 
-def _sea_connected(sea: set[AxialCoord], sources: set[AxialCoord], sinks: set[AxialCoord]) -> bool:
-    """Plain BFS reachability from any hex in `sources` to any hex in
-    `sinks`, moving only through hexes in `sea`."""
-    frontier = list(sources & sea)
+def _blocks_touch(a: frozenset[AxialCoord], b: frozenset[AxialCoord]) -> bool:
+    """Whether hex-set `a` touches hex-set `b` -- they share a hex, or any
+    hex of one is directly adjacent to any hex of the other. Used only
+    for matching a 2x2 block against a port's own adjacent-sea hexes
+    (`has_wide_enough_sea_passage`'s `sources`/`sinks`) -- a port is
+    never part of any block itself, just next to one, so adjacency (not
+    overlap) is the right relation there. NOT used between two blocks
+    themselves -- see `_blocks_overlap` for why that needs to be
+    stricter."""
+    if a & b:
+        return True
+    return any(n in b for h in a for n in neighbors(h))
+
+
+def _blocks_overlap(a: frozenset[AxialCoord], b: frozenset[AxialCoord]) -> bool:
+    """Whether 2x2 blocks `a` and `b` share at least one hex -- the
+    connectivity relation `_blocks_connected` moves between blocks on,
+    deliberately stricter than `_blocks_touch`'s mere adjacency: two
+    blocks that only touch corner-to-corner, sharing no hex at all, can
+    each be a genuine patch of open water while the "connection" between
+    them is really just one hex -- a one-hex-wide pinch, exactly what
+    this whole check exists to reject. Requiring overlap instead means
+    moving from `a` to `b` is a true one-hex translation of the same
+    formation, continuously afloat throughout."""
+    return bool(a & b)
+
+
+# Every (d_col, d_row) offset between two 2x2 blocks' anchors that can
+# possibly overlap -- verified empirically (see tests/test_mapgen.py)
+# across both odd-q column parities to be exactly the 8 surrounding
+# anchors, unlike `_blocks_touch`'s looser adjacency (which reaches up to
+# 2 columns/rows out, and asymmetrically by parity) -- overlap only ever
+# happens this close in, regardless of parity, since it requires an
+# actual shared hex, not just a neighboring one.
+_BLOCK_NEIGHBOR_OFFSETS = [
+    (dc, dr) for dc in range(-1, 2) for dr in range(-1, 2) if (dc, dr) != (0, 0)
+]
+
+
+def _blocks_connected(
+    blocks: dict[AxialCoord, frozenset[AxialCoord]],
+    sources: set[AxialCoord],
+    sinks: set[AxialCoord],
+) -> bool:
+    """BFS from `sources` to `sinks` over every anchor in `blocks`, moving
+    from one block to another only when `_blocks_overlap` confirms they
+    actually share a hex. Candidate next-anchors come from applying
+    `_BLOCK_NEIGHBOR_OFFSETS` in offset coordinates."""
+    frontier = list(sources)
     visited = set(frontier)
     while frontier:
-        coord = frontier.pop()
-        if coord in sinks:
+        anchor = frontier.pop()
+        if anchor in sinks:
             return True
-        for n in neighbors(coord):
-            if n in sea and n not in visited:
-                visited.add(n)
-                frontier.append(n)
+        col, row = axial_to_offset(anchor)
+        for dc, dr in _BLOCK_NEIGHBOR_OFFSETS:
+            candidate = offset_to_axial(col + dc, row + dr)
+            if candidate in visited or candidate not in blocks:
+                continue
+            if _blocks_overlap(blocks[anchor], blocks[candidate]):
+                visited.add(candidate)
+                frontier.append(candidate)
     return bool(visited & sinks)
 
 

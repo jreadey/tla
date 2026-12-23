@@ -30,7 +30,7 @@ never persisted, never visible to the UI or a human player.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterator
@@ -183,6 +183,15 @@ class NaivePolicy:
         None if `player` hasn't had `plan_movement` called for them yet
         this game."""
         return self._enemy_models.get(player)
+
+    def enemy_belief_snapshot_for(self, player: PlayerId) -> dict | None:
+        """Read-only diagnostic snapshot of `player`'s current `EnemyModel`
+        belief (see `EnemyModel.belief_snapshot`) -- for `tla.replay`'s
+        replay logging, mirrors `task_forces_for`/`posture_snapshot_for`.
+        None if `player` hasn't had `plan_movement` called for them yet
+        this game."""
+        model = self._enemy_models.get(player)
+        return model.belief_snapshot() if model is not None else None
 
     def close_enemy_belief_store(self) -> None:
         """No-op if `enemy_belief_path` was never given, or already
@@ -422,6 +431,16 @@ class NaivePolicy:
         should_retreat_by_force: dict[int, bool] = {}
         for f in forces:
             if f.retreating:
+                # Already retreating -- _pick_strategy_for_force is never
+                # consulted (see plan_movement's own module docstring on
+                # this skip), so its own diagnostic fields would
+                # otherwise go stale, still showing whichever strategy
+                # triggered the retreat turns ago. Stamped directly here
+                # instead, same as _record_strategy_diagnostics would.
+                f.last_strategy = Strategy.RETREAT.value
+                f.last_strategy_gate = "already_retreating"
+                f.last_visible_threat = False
+                f.last_probable_threat = False
                 continue
             strategy, should_retreat = _pick_strategy_for_force(
                 f, game_state, player, stance_visible_enemies, forces, pace_by_force, model
@@ -578,9 +597,9 @@ class NaivePolicy:
         # own battles here (the game loop clears it right after
         # plan_movement returns) -- the one place combat updates belief.
         self._enemy_model_for(game_state, player).end_turn(game_state)
-        self._reconcile_defender_belief(game_state, player)
+        self.reconcile_defender_belief(game_state, player)
 
-    def _reconcile_defender_belief(self, game_state: GameState, player: PlayerId) -> None:
+    def reconcile_defender_belief(self, game_state: GameState, player: PlayerId) -> None:
         """Being attacked reveals the attacker -- a real gap a replay
         review caught: `EnemyModel` only ever reads `game_state.
         battle_log` for entries where *it's* the attacker (see
@@ -594,7 +613,24 @@ class NaivePolicy:
         opponent's own EnemyModel -- a different instance than the one
         `end_turn` just updated above -- gets a chance to observe each
         attacker directly, the same way a real sighting would, before the
-        game loop clears battle_log for the next half-turn."""
+        game loop clears battle_log for the next half-turn.
+
+        Public, and called here as the last step of this player's own
+        `plan_movement` -- but that's only half the story once either
+        seat can be human (`Config.player_kinds`): a human player's own
+        attacks never run through `plan_movement` at all, so nothing
+        ever calls this on their behalf. `tla.rendering.game_view` calls
+        this directly too, right after *any* player's move phase ends
+        (human or AI), while `battle_log` is still populated -- found via
+        a real replay review (game89): an AI carrier sat right next to a
+        human-controlled submarine that had just revealed itself by
+        sinking a sister carrier, and never reacted at all, because
+        every validation this mechanism had ever been checked against
+        was AI-vs-AI self-play, where it already fired both ways
+        automatically and this gap had no way to show up. Harmless (if
+        slightly wasteful) to call for a player whose opponent isn't
+        AI-controlled at all -- just updates an `EnemyModel` nothing
+        ever reads."""
         opponent = opponent_of(player, game_state)
         opponent_model = self._enemy_model_for(game_state, opponent)
         for entry in game_state.battle_log:
@@ -1402,6 +1438,29 @@ def _weighted_damage(ship: Ship, ai_config: AiConfig, stats: dict[ShipKind, Ship
     return value
 
 
+@dataclass(frozen=True)
+class EngagementProjection:
+    """`_project_engagement_value`'s full result for one candidate
+    `Strategy` -- the plain float `.value` every existing caller/test
+    already compares, plus `.visible_threat`/`.probable_threat`: whether
+    *any* member's own projected position was exposed to a directly-
+    sighted kill, or (a fuzzier, `AiConfig.probable_threat_engagement_
+    enabled`-gated signal) a believed-but-never-sighted concentration
+    (`EnemyModel.expected_strength_near`). Exists purely so `tla.ai.
+    task_force.TaskForce.last_visible_threat`/`last_probable_threat` (see
+    that field's own docstring for the real replay-review gap this
+    closes -- a force that walked into a devastating loss with no way to
+    tell afterward whether it ever even considered the threat it was
+    approaching) can report *which kind* of threat informed the force's
+    final choice, without `_project_engagement_value` having to recompute
+    anything a second time or change what every other caller already
+    gets back (`.value` behaves exactly like the old bare float)."""
+
+    value: float
+    visible_threat: bool
+    probable_threat: bool
+
+
 def _project_engagement_value(
     force: TaskForce,
     game_state: GameState,
@@ -1411,7 +1470,7 @@ def _project_engagement_value(
     pace_by_force: dict[int, int],
     model: EnemyModel,
     strategy: Strategy = Strategy.ADVANCE,
-) -> float:
+) -> EngagementProjection:
     """(carrier-weighted damage this force could secure-kill this turn,
     from current positions -- reachability already reflects "if we
     advance/engage as normal") minus (carrier-weighted damage this
@@ -1450,10 +1509,10 @@ def _project_engagement_value(
     stats = game_state.config.ship_stats.stats
     members = [game_state.ships[i] for i in force.member_ids if i in game_state.ships]
     if not members or not visible_enemies:
-        return 0.0
+        return EngagementProjection(0.0, False, False)
     total_value = sum(_weighted_damage(m, ai_config, stats) for m in members)
     if total_value <= 0:
-        return 0.0
+        return EngagementProjection(0.0, False, False)
 
     # Gained: enemy ships this force could secure-kill this turn (solo or
     # jointly among its own members only -- see tla.ai.tactics.
@@ -1510,6 +1569,8 @@ def _project_engagement_value(
     # docstring), so its threat is only ever counted once, via
     # secures_kill above.
     at_risk = 0.0
+    any_visible_threat = False
+    any_probable_threat = False
     responders = [e for e in visible_enemies.values() if e.id not in confirmed_kills]
     for m in members:
         hypothetical = replace(m, position=projected[m.id])
@@ -1524,8 +1585,10 @@ def _project_engagement_value(
             probable_threat = believed_damage >= hypothetical.current_hp
         if visible_threat or probable_threat:
             at_risk += _weighted_damage(m, ai_config, stats)
+        any_visible_threat = any_visible_threat or visible_threat
+        any_probable_threat = any_probable_threat or probable_threat
 
-    return (gained - at_risk) / total_value
+    return EngagementProjection((gained - at_risk) / total_value, any_visible_threat, any_probable_threat)
 
 
 def _pick_strategy_for_force(
@@ -1551,9 +1614,23 @@ def _pick_strategy_for_force(
     outnumbered_margin` race `tla.ai.task_force.is_outnumbered` itself uses,
     purely as a gate here, not a verdict). A clearly outmatched force is
     `is_outnumbered`'s own job (checked independently in `update_task_
-    force_stance`, unaffected by this function); a clearly ahead force just
-    proceeds with `ADVANCE`, since there's nothing to gain from spending
-    four dry runs to prove what's already obvious.
+    force_stance`, unaffected by this function).
+
+    A clearly-ahead-on-visible-sightings force doesn't just proceed with
+    `ADVANCE` unconditionally, though -- found via a real replay review
+    (game92): a 12-ship force cleared this exact check every turn right up
+    until it walked into a believed-accurately, never-fully-sighted
+    18-ship concentration, because the old version of this skip never once
+    consulted the force's own `EnemyModel` belief, only what it could
+    currently see within the narrower `task_force_threat_radius`. Now,
+    before taking that skip (when `AiConfig.probable_threat_engagement_
+    enabled`), also checks the worst-case member's own `EnemyModel.
+    expected_strength_near` at `AiConfig.probable_threat_radius` (wider,
+    and already folds in every directly-visible nearby enemy too, so
+    strictly the fuller picture) against this force's own power -- only
+    skips the four dry runs if *that* still looks clearly favorable too.
+    Otherwise falls through to the real evaluation below, same as a close
+    call on visible sightings alone always has.
 
     Otherwise, scores all four strategies via `_project_engagement_value`
     and picks the best. Ties favor, in order, `ADVANCE`, `HOLD`,
@@ -1564,6 +1641,7 @@ def _pick_strategy_for_force(
     ai_config = game_state.config.ai
     members = [game_state.ships[i] for i in force.member_ids if i in game_state.ships]
     if not visible_enemies or not members:
+        _record_strategy_diagnostics(force, Strategy.ADVANCE, "no_target", False, False)
         return Strategy.ADVANCE, False
 
     nearby_enemies = [
@@ -1573,9 +1651,46 @@ def _pick_strategy_for_force(
     ]
     ours = group_power(members, game_state)
     theirs = group_power(nearby_enemies, game_state)
-    if outmatched(theirs, ours, ai_config.task_force_outnumbered_margin) or outmatched(
-        ours, theirs, ai_config.task_force_outnumbered_margin
-    ):
+    if outmatched(theirs, ours, ai_config.task_force_outnumbered_margin):
+        # theirs loses to ours -- we clearly outmatch what's *directly
+        # visible* nearby. That alone used to be enough to skip the full
+        # evaluation below -- the real gap a replay review (game92) hit:
+        # a 12-ship force cleared this exact check every turn right up
+        # until it walked into a believed-accurately, never-fully-sighted
+        # 18-ship concentration, because this early exit never once
+        # consulted its own EnemyModel belief, only what it could
+        # currently see within the narrower task_force_threat_radius.
+        # AiConfig.probable_threat_engagement_enabled's own wider-radius
+        # belief check only ever ran inside _project_engagement_value --
+        # which this exact skip prevented from ever being reached. Now
+        # also checked here: expected_strength_near already folds in
+        # every currently-visible nearby enemy too (a tracked ship
+        # contributes in full when within radius -- see that method's
+        # own docstring), so this is strictly the fuller picture, never
+        # a weaker one than theirs alone. Worst-case member position
+        # (max believed damage), matching the per-ship exposure framing
+        # _project_engagement_value's own at-risk loop already uses --
+        # summing across members would double-count the same believed
+        # ships wherever members' radii overlap.
+        still_clear = True
+        if ai_config.probable_threat_engagement_enabled:
+            believed_worst = max(
+                (model.expected_strength_near(m.position, ai_config.probable_threat_radius) for m in members),
+                key=lambda power: power[1],
+            )
+            still_clear = outmatched(believed_worst, ours, ai_config.task_force_outnumbered_margin)
+        if still_clear:
+            _record_strategy_diagnostics(force, Strategy.ADVANCE, "outmatches", False, False)
+            return Strategy.ADVANCE, False
+        # Not actually clear once the believed concentration counts too --
+        # fall through to the real, per-strategy evaluation below instead
+        # of advancing blind into it.
+    elif outmatched(ours, theirs, ai_config.task_force_outnumbered_margin):
+        # ours loses to theirs -- we're clearly outmatched (is_outnumbered's
+        # own job to act on, not this function's -- see the docstring above).
+        # No belief check needed here: expected_strength_near can only ever
+        # make a visible loss look worse, never safer.
+        _record_strategy_diagnostics(force, Strategy.ADVANCE, "outmatched", False, False)
         return Strategy.ADVANCE, False
 
     scores = {
@@ -1584,8 +1699,25 @@ def _pick_strategy_for_force(
         )
         for s in Strategy
     }
-    best = max(Strategy, key=lambda s: (scores[s], -_STRATEGY_DRASTICNESS[s]))
+    best = max(Strategy, key=lambda s: (scores[s].value, -_STRATEGY_DRASTICNESS[s]))
+    _record_strategy_diagnostics(force, best, "evaluated", scores[best].visible_threat, scores[best].probable_threat)
     return best, best is Strategy.RETREAT
+
+
+def _record_strategy_diagnostics(
+    force: TaskForce, strategy: Strategy, gate: str, visible_threat: bool, probable_threat: bool
+) -> None:
+    """Stamps `_pick_strategy_for_force`'s own verdict onto `force` --
+    diagnostic-only state (see `TaskForce.last_strategy`'s own docstring
+    for why this exists and what each `gate` value means), read only by
+    `tla.replay`'s opt-in task-force logging. Factored out purely so
+    every one of `_pick_strategy_for_force`'s four return points stamps
+    the exact same four fields, rather than relying on each call site to
+    remember all of them."""
+    force.last_strategy = strategy.value
+    force.last_strategy_gate = gate
+    force.last_visible_threat = visible_threat
+    force.last_probable_threat = probable_threat
 
 
 def _reevaluate_strategy_on_new_sightings(

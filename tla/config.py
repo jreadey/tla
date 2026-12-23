@@ -18,7 +18,7 @@ DEFAULT_SHIP_STATS: dict[ShipKind, ShipStats] = {
     ShipKind.BATTLESHIP: ShipStats(movement=4, hp=12, damage=4, asw=1, cost=10),
     ShipKind.CARRIER: ShipStats(movement=4, hp=7, damage=2, asw=1, cost=10),
     ShipKind.CRUISER: ShipStats(movement=4, hp=8, damage=3, asw=2, cost=7),
-    ShipKind.DESTROYER: ShipStats(movement=3, hp=6, damage=2, asw=3, cost=4),
+    ShipKind.DESTROYER: ShipStats(movement=3, hp=6, damage=2, asw=4, cost=4),
     ShipKind.SUBMARINE: ShipStats(
         movement=3, movement_submerged=1, hp=4, damage=4, asw=1, cost=4
     ),
@@ -99,6 +99,20 @@ class PortConfig:
     # let a single blockading ship pin a port shut right at its own
     # doorstep, with no other way in or out at all.
     min_port_sea_neighbors: int = 2
+    # A generated map is also rejected unless every pair of a single
+    # player's own ports has a real sea-route distance (see
+    # tla.mapgen.has_allied_ports_within_sea_range) within this fraction
+    # of the longer map dimension -- a port can look close to its
+    # teammates by plain hex distance while actually sitting a long way
+    # around by the only sea route available (e.g. the far side of an
+    # island), letting the enemy mass against it long before
+    # reinforcements could arrive by sea (user's own reported game: one
+    # side had an isolated port exactly this way, and it decided the
+    # game). A fraction of the map's own size, not a flat hex count, for
+    # the same reason MapConfig.max_route_distance_fraction is -- scales
+    # automatically with map size instead of needing its own per-size
+    # retuning.
+    max_allied_port_sea_distance_fraction: float = 0.5
 
 
 @dataclass
@@ -134,6 +148,20 @@ class ProductionConfig:
             ShipKind.PATROL_BOAT,
         ]
     )
+    # A hard cap on each player's own total living ship count, checked
+    # independently per player (one side hitting it never affects the
+    # other's own production) -- added for a large map, where an
+    # unbounded fleet over a long game gets slow to simulate and tedious
+    # for a human to manage. 0 means no cap (today's behavior,
+    # unchanged). Once a player is at or over the cap, a port that would
+    # otherwise spawn its next ship this turn still banks its points
+    # (see tla.production.run_production) -- it just doesn't spend them
+    # or advance build_order's own position yet, so nothing earned is
+    # ever lost. The instant that player's count drops back under the
+    # cap (losses, mainly), the next port processed with enough already-
+    # banked points spawns immediately -- no separate resume state
+    # needed, since this is checked fresh every call, not latched.
+    max_ships: int = 0
 
 
 @dataclass
@@ -154,6 +182,37 @@ class FowConfig:
     # one of their own aircraft carriers -- both see further than a
     # regular ship does.
     port_and_carrier_visibility_radius: int = 4
+
+
+@dataclass
+class SoundConfig:
+    """Sound effects (attack, sink, your-turn chime) -- see
+    tla.rendering.sound.play, the sole reader of this."""
+
+    enabled: bool = True
+    volume: float = 0.5
+
+
+@dataclass
+class TimerConfig:
+    """Optional per-move thinking-time limit for a human player's own
+    movement phase -- see tla.rendering.game_view.GameView's
+    turn_timer_remaining/_turn_timer_paused/on_update for how this is
+    enforced: once time runs out, ready or not, the phase ends exactly
+    as if Enter had been pressed (any in-progress drag is aborted, not
+    committed -- nothing beyond what was already moved this phase is
+    lost). Counts down only during actual real time the player could be
+    acting on their own move -- paused while any blocking modal overlay
+    is up (a battle decision, the after-action report, help, etc. -- see
+    _turn_timer_paused), so a long battle or dialog doesn't silently eat
+    into the next move's own thinking time. Never applies to an
+    AI-controlled seat -- AiConfig.turn_pacing_seconds already paces
+    that, and it isn't "thinking" in the sense this is about.
+
+    seconds <= 0 (the default) disables the timer entirely -- unlimited
+    time, today's behavior, unchanged."""
+
+    seconds: float = 0
 
 
 @dataclass
@@ -683,6 +742,23 @@ class AiConfig:
     move_score_exposure_weight: float = 1.0
     move_score_vision_weight: float = 1.0
     move_score_rearguard_weight: float = 0.5
+    # Discourages landing on a port the ship's own side already controls
+    # (tla.tile.Tile.port_display_owner == ship.owner) and isn't
+    # currently occupied by an enemy -- doing so earns nothing (the hex
+    # was already friendly) and, worse, blocks that port's own
+    # production from ever spawning a ship it's already paid for while
+    # occupied (tla.production.run_production never places a new hull
+    # on an occupied hex, no matter how many points are banked). Does
+    # not discourage capturing or recapturing a port that ISN'T already
+    # the ship's own -- the opposite situation, a deliberate goal, not
+    # self-sabotage. Found via a real playtest: a patrol boat wandered
+    # onto its own just-built, undefended port for no reason, and (at
+    # the time) that silently blocked the port's own production for as
+    # long as it sat there -- see also the production-rule fix in the
+    # same session, which makes points keep banking while occupied
+    # rather than being lost outright, so this term is about not
+    # blocking the *spawn* unnecessarily, not about points being lost.
+    move_score_own_port_weight: float = 1.0
     # Radius (sea hexes) EnemyModel.mass_near/expected_strength_near use
     # for both the exposure term (any enemy kind) and the vision term's
     # submerged-submarine suppression check (submarines only).
@@ -696,6 +772,87 @@ class AiConfig:
     # case without a separate ordering rule (see move_scoring's own
     # module docstring).
     move_score_sub_threat_threshold: float = 0.15
+    # tla.ai.move_scoring._attack_term: flat bonus added to an attack's
+    # own value, scaled by how close the attacking ship's force is to
+    # AiConfig.task_force_target_max_size (0 well below it, this value's
+    # full amount once at or above it -- see _readiness_fraction). User's
+    # own design and framing, given directly: multiple carriers stacked
+    # in one force are a lot more useful than the same carriers split
+    # across separate forces (their air-cover bonuses actually stack in
+    # a single engagement -- 2 lets a battleship one-shot a destroyer, 3
+    # a carrier, 4 a cruiser), so there's no hard one-carrier-per-force
+    # rule to begin with (see form_task_forces/recruit_into_open_forces),
+    # but a large, well-developed force sitting idle wastes exactly that
+    # advantage. This doesn't send a force looking for a fight -- it only
+    # ever applies to a destination already being scored as a genuine
+    # attack -- just makes it noticeably more willing to actually take
+    # one on once it's grown large enough to be dangerous, rather than
+    # continuing to hang back the same amount a brand-new force would.
+    # Deliberately additive (not a multiplier on the whole attack value)
+    # so it nudges a marginal attack toward worth taking without also
+    # making an already-bad trade look even worse. Born from a replay
+    # review (game88/configs/dev_scored.json): several of a player's
+    # own large forces, each near its own target size, sat blockading
+    # the same chokepoint indefinitely rather than ever engaging
+    # anything -- the deeper fix (how many task forces a player should
+    # field, and where -- a "theater" layer) is explicitly deferred by
+    # the user's own call; this is the scoped piece addressed now. Not
+    # yet self-play-tuned.
+    task_force_readiness_bonus: float = 1.0
+    # Weight for tla.ai.move_scoring._fog_proximity_term -- a candidate
+    # hex's proximity to currently-unseen territory, scaled by how much
+    # of the opponent's fleet is still entirely unaccounted for (never
+    # individually sighted or inferred from a battle -- see
+    # EnemyModel.unresolved_strength), tiered by hex distance to the
+    # nearest unseen hex (see move_scoring._FOG_PROXIMITY_TIERS). A
+    # deliberately cruder, worst-case-flavored complement to the exposure
+    # term's own diffused-belief estimate: that estimate is an *average*
+    # concentration, which reads as safe near a wide fog boundary purely
+    # because many still-unresolved ships' believed mass is spread thin
+    # across everywhere they could plausibly be -- this term doesn't
+    # care how thin the average is, only that something unseen remains
+    # possible nearby. Born from a replay review (game82, turn 3): a
+    # battleship walked itself right up next to a visible enemy
+    # battleship, in open sea only 1-2 hexes from genuinely unseen
+    # territory, with 7 of the opponent's ships still completely
+    # unaccounted for -- the exposure term alone saw essentially zero
+    # risk there. 0 unconditionally with fog of war disabled (nothing is
+    # ever "unseen" to flag), and 0 unconditionally for a carrier -- see
+    # that function's own docstring for why (it's the one ship equipped
+    # to resolve its own uncertainty before fully committing, rather than
+    # genuinely wandering in blind).
+    #
+    # Lowered from the original 1.0 after a further replay review
+    # (game84/85): at full weight this term didn't just discourage a
+    # genuinely blind advance, it dominated goal-progress almost
+    # everywhere early in a game (when nearly the whole opponent fleet
+    # is still unresolved by construction) regardless of real danger --
+    # a non-carrier escort would rather sit at its own starting hex, or
+    # even step backward, than take the one available step that happened
+    # to point toward any not-yet-scouted hex, since that one term alone
+    # could outweigh a dozen hexes' worth of goal-progress. User's own
+    # call after seeing it in play: "the bias for the fog should be
+    # turned down a bit." Still not self-play-tuned -- a further pass
+    # once this mechanism's shape has settled is expected.
+    move_score_fog_proximity_weight: float = 0.3
+
+    # How many hexes of its own movement a carrier holds back each turn,
+    # unspent on its own goal-seeking, specifically so it has something
+    # left to reposition with afterward if a nearby escort's already-
+    # committed attack would newly secure a kill with carrier-bonus
+    # backup it doesn't have yet (see tla.ai.move_scoring._assist_
+    # attacks_with_reserved_carriers). User's own design, including the
+    # tension it exists to resolve: a carrier sitting exactly where an
+    # escort's fight needs it is also a carrier more exposed than it
+    # would otherwise choose to be -- so the reserve is spent only when
+    # it actually flips a kill from unsecured to secured (never for a
+    # partial assist that doesn't change the outcome), and only the
+    # deliberately-withheld tail end of the carrier's own turn is ever
+    # at stake, never the whole thing: everything before this is still
+    # the carrier's own ordinary, risk-aware move. 0 disables the
+    # mechanism entirely (today's behavior -- a carrier spends its whole
+    # turn on its own goal/safety, with nothing held back).
+    carrier_assist_reserve_hexes: int = 2
 
 
 @dataclass
@@ -708,6 +865,8 @@ class Config:
     combat: CombatConfig = field(default_factory=CombatConfig)
     fow: FowConfig = field(default_factory=FowConfig)
     ai: AiConfig = field(default_factory=AiConfig)
+    sound: SoundConfig = field(default_factory=SoundConfig)
+    timer: TimerConfig = field(default_factory=TimerConfig)
     # Which side each player is -- "human" (default) or "ai". Session/launch
     # configuration (who's driving each seat), not persisted game state --
     # see main.py's --ai flag and tla.rendering.game_view's use of this to
@@ -739,6 +898,8 @@ def _apply_overrides(base: Config, data: dict) -> Config:
     combat_cfg = replace(base.combat, **data.get("combat", {}))
     fow_cfg = replace(base.fow, **data.get("fow", {}))
     ai_cfg = replace(base.ai, **data.get("ai", {}))
+    sound_cfg = replace(base.sound, **data.get("sound", {}))
+    timer_cfg = replace(base.timer, **data.get("timer", {}))
 
     player_kinds = dict(base.player_kinds)
     for name, kind in data.get("player_kinds", {}).items():
@@ -764,5 +925,7 @@ def _apply_overrides(base: Config, data: dict) -> Config:
         combat=combat_cfg,
         fow=fow_cfg,
         ai=ai_cfg,
+        sound=sound_cfg,
+        timer=timer_cfg,
         player_kinds=player_kinds,
     )

@@ -2154,7 +2154,7 @@ def test_defense_stall_turns_never_tracks_a_block_role_ship():
         assert policy._defense_stall_turns.get(PLAYER_A, {}) == {}
 
 
-# -- cross-model belief reconciliation (see NaivePolicy._reconcile_defender_belief) --
+# -- cross-model belief reconciliation (see NaivePolicy.reconcile_defender_belief) --
 # Regression tests for a real gap a replay review caught: EnemyModel could
 # only ever observe combat where it was the attacker (game_state.battle_log
 # has a half-turn lifecycle, gone by the time the defending side's own model
@@ -2184,7 +2184,7 @@ def test_being_attacked_reveals_the_attacker_to_the_defenders_own_model():
     # Player B's own plan_movement/begin_turn has never been called at all
     # -- yet its EnemyModel should already know about the attacking
     # submarine, purely from having been attacked by it.
-    policy._reconcile_defender_belief(gs, PLAYER_A)
+    policy.reconcile_defender_belief(gs, PLAYER_A)
 
     b_model = policy.enemy_model_for(PLAYER_B)
     assert b_model is not None
@@ -2217,7 +2217,7 @@ def test_an_attacker_that_dies_in_the_exchange_is_recorded_sunk_by_the_defenders
         )
     )
 
-    policy._reconcile_defender_belief(gs, PLAYER_A)
+    policy.reconcile_defender_belief(gs, PLAYER_A)
 
     assert 7 not in b_model.tracked_ships()
     assert b_model.alive_count(ShipKind.SUBMARINE) == 0
@@ -2361,7 +2361,7 @@ def test_project_engagement_value_is_zero_with_no_visible_enemies():
     gs = _game_state(board, [ship])
     force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
 
-    assert _project_engagement_value(force, gs, PLAYER_A, {}, [force], {}, _empty_enemy_model(gs)) == 0.0
+    assert _project_engagement_value(force, gs, PLAYER_A, {}, [force], {}, _empty_enemy_model(gs)).value == 0.0
 
 
 def test_project_engagement_value_is_positive_for_a_clean_kill_with_no_risk():
@@ -2372,7 +2372,7 @@ def test_project_engagement_value_is_positive_for_a_clean_kill_with_no_risk():
     force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
     pace = _compute_force_pace(gs, [force])
 
-    value = _project_engagement_value(force, gs, PLAYER_A, {2: target}, [force], pace, _empty_enemy_model(gs))
+    value = _project_engagement_value(force, gs, PLAYER_A, {2: target}, [force], pace, _empty_enemy_model(gs)).value
 
     assert value > 0
 
@@ -2385,7 +2385,7 @@ def test_project_engagement_value_is_negative_for_a_hopeless_fight():
     force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
     pace = _compute_force_pace(gs, [force])
 
-    value = _project_engagement_value(force, gs, PLAYER_A, {2: enemy}, [force], pace, _empty_enemy_model(gs))
+    value = _project_engagement_value(force, gs, PLAYER_A, {2: enemy}, [force], pace, _empty_enemy_model(gs)).value
 
     assert value < 0
 
@@ -2400,7 +2400,7 @@ def test_project_engagement_value_a_confirmed_kill_is_excluded_from_the_risk_sid
     force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
     pace = _compute_force_pace(gs, [force])
 
-    value = _project_engagement_value(force, gs, PLAYER_A, {2: target}, [force], pace, _empty_enemy_model(gs))
+    value = _project_engagement_value(force, gs, PLAYER_A, {2: target}, [force], pace, _empty_enemy_model(gs)).value
 
     stats = Config().ship_stats.stats
     # gained = patrol boat's damage stat; at_risk = 0 (its only threat is
@@ -2434,7 +2434,7 @@ def test_project_engagement_value_weighs_an_at_risk_carrier_more_heavily():
         gs = GameState(config=config, board=board, ships={1: at_risk_ship, 3: safe_ship, 2: enemy})
         force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 3})
         pace = _compute_force_pace(gs, [force])
-        return _project_engagement_value(force, gs, PLAYER_A, {2: enemy}, [force], pace, _empty_enemy_model(gs))
+        return _project_engagement_value(force, gs, PLAYER_A, {2: enemy}, [force], pace, _empty_enemy_model(gs)).value
 
     carrier_at_risk = scenario_value(ShipKind.CARRIER, ShipKind.DESTROYER)
     destroyer_at_risk = scenario_value(ShipKind.DESTROYER, ShipKind.DESTROYER)
@@ -2662,11 +2662,11 @@ def test_project_engagement_value_at_risk_increases_for_a_probable_unseen_enemy(
 
     enabled = _project_engagement_value(
         force, gs, PLAYER_A, {2: weak_visible}, [force], pace, model, strategy=Strategy.HOLD
-    )
+    ).value
     disabled_gs = replace(gs, config=replace(gs.config, ai=AiConfig(probable_threat_engagement_enabled=False)))
     disabled = _project_engagement_value(
         force, disabled_gs, PLAYER_A, {2: weak_visible}, [force], pace, model, strategy=Strategy.HOLD
-    )
+    ).value
 
     assert enabled < disabled
 
@@ -2686,11 +2686,11 @@ def test_project_engagement_value_ignores_probable_threat_below_one_round_kill_t
 
     enabled = _project_engagement_value(
         force, gs, PLAYER_A, {2: weak_visible}, [force], pace, model, strategy=Strategy.HOLD
-    )
+    ).value
     disabled_gs = replace(gs, config=replace(gs.config, ai=AiConfig(probable_threat_engagement_enabled=False)))
     disabled = _project_engagement_value(
         force, disabled_gs, PLAYER_A, {2: weak_visible}, [force], pace, model, strategy=Strategy.HOLD
-    )
+    ).value
 
     assert enabled == disabled
 
@@ -2709,11 +2709,11 @@ def test_project_engagement_value_no_double_counting_from_a_visible_enemys_own_m
 
     enabled = _project_engagement_value(
         force, gs, PLAYER_A, {2: strong_visible}, [force], pace, model, strategy=Strategy.HOLD
-    )
+    ).value
     disabled_gs = replace(gs, config=replace(gs.config, ai=AiConfig(probable_threat_engagement_enabled=False)))
     disabled = _project_engagement_value(
         force, disabled_gs, PLAYER_A, {2: strong_visible}, [force], pace, model, strategy=Strategy.HOLD
-    )
+    ).value
 
     assert enabled == disabled
 
@@ -2732,14 +2732,14 @@ def test_probable_threat_radius_bounds_which_believed_mass_counts():
     outside._pool_for(ShipKind.BATTLESHIP).field.set_point_mass(AxialCoord(4, 0), 1.0)  # radius 3 + 1
     value_outside = _project_engagement_value(
         force, gs, PLAYER_A, {2: weak_visible}, [force], pace, outside, strategy=Strategy.HOLD
-    )
+    ).value
 
     inside = _empty_enemy_model(gs)
     inside._pool_for(ShipKind.BATTLESHIP).count = 1
     inside._pool_for(ShipKind.BATTLESHIP).field.set_point_mass(AxialCoord(3, 0), 1.0)  # exactly radius 3
     value_inside = _project_engagement_value(
         force, gs, PLAYER_A, {2: weak_visible}, [force], pace, inside, strategy=Strategy.HOLD
-    )
+    ).value
 
     assert value_outside == 0.0
     assert value_inside < 0.0
@@ -2809,7 +2809,7 @@ def test_probable_threat_engagement_disabled_is_a_pure_no_op():
 
     value = _project_engagement_value(
         force, gs, PLAYER_A, {2: weak_visible}, [force], pace, model, strategy=Strategy.HOLD
-    )
+    ).value
 
     assert value == 0.0  # gained (0) - at_risk (0, flag off) over total_value
 

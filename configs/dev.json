@@ -1,13 +1,18 @@
 {
   "map": {
-    "width": 20,
-    "height": 12,
+    "width": 22,
+    "height": 14,
     "noise_scale": 6.0,
-    "sea_level": 0.15
+    "sea_level": 0.15,
+    "max_generation_attempts": 300
   },
   "ports": {
-    "ports_per_player": 2,
+    "ports_per_player": 3,
     "min_port_spacing": 2
+  },
+  "production": {
+    "build_order": ["battleship", "patrol_boat", "destroyer", "carrier", "submarine", "cruiser"],
+    "points_per_turn": 2
   },
   "fleet": {
     "battleship": 1,

@@ -1,5 +1,13 @@
 from tla.ai.enemy_model import EnemyModel
-from tla.ai.move_scoring import _flagship, plan_force_movement_scored, score_move
+from tla.ai.move_scoring import (
+    _flagship,
+    _nearest_unseen_distance,
+    _plan_moves,
+    _readiness_fraction,
+    _round_robin_order,
+    plan_force_movement_scored,
+    score_move,
+)
 from tla.ai.tactics import action_value
 from tla.ai.task_force import GoalKind, TaskForce, TaskForceGoal, sea_distance_field
 from tla.board import Board
@@ -55,6 +63,9 @@ def _zeroed_ai_config(**overrides) -> AiConfig:
         "move_score_exposure_weight": 0.0,
         "move_score_vision_weight": 0.0,
         "move_score_rearguard_weight": 0.0,
+        "move_score_own_port_weight": 0.0,
+        "move_score_fog_proximity_weight": 0.0,
+        "task_force_readiness_bonus": 0.0,
     }
     fields.update(overrides)
     return AiConfig(**fields)
@@ -118,6 +129,45 @@ def test_score_move_attack_term_still_equals_action_value_when_a_kill_is_secured
     score = score_move(cruiser, weak_target.position, gs, force, {2: weak_target}, model, None, gs.config.ai)
 
     assert score == action_value(cruiser, weak_target, gs, gs.config.ai)
+
+
+def test_readiness_fraction_scales_with_force_size_toward_the_target_max():
+    ai_config = AiConfig(task_force_target_max_size=20)
+    small = TaskForce(id=1, owner=PLAYER_A, member_ids=set(range(4)))  # 4 members
+    large = TaskForce(id=2, owner=PLAYER_A, member_ids=set(range(20)))  # at the cap
+
+    assert _readiness_fraction(small, ai_config) == 0.2
+    assert _readiness_fraction(large, ai_config) == 1.0
+
+
+def test_readiness_fraction_caps_at_one_beyond_the_target_max():
+    ai_config = AiConfig(task_force_target_max_size=10)
+    oversized = TaskForce(id=1, owner=PLAYER_A, member_ids=set(range(25)))
+
+    assert _readiness_fraction(oversized, ai_config) == 1.0
+
+
+def test_attack_term_grows_with_force_readiness():
+    # User's own design: a large, well-developed force should be
+    # noticeably more willing to actually take a fight than a brand-new
+    # one would be -- multiple carriers stacked in one force are far
+    # more useful in a single engagement than split across separate
+    # forces, so a force that's grown large shouldn't hang back the same
+    # amount a tiny one would.
+    board = _sea_board()
+    config = _config(ai=_zeroed_ai_config(move_score_attack_weight=1.0, task_force_readiness_bonus=1.0))
+    cruiser = _ship(AxialCoord(0, 0), ShipKind.CRUISER, PLAYER_A, 1)
+    target = _ship(AxialCoord(1, 0), ShipKind.DESTROYER, PLAYER_B, 2, hp=2)
+    gs = _game_state(board, [cruiser, target], config)
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    small_force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    large_force = TaskForce(id=2, owner=PLAYER_A, member_ids={1} | set(range(100, 100 + 19)))
+
+    small_score = score_move(cruiser, target.position, gs, small_force, {2: target}, model, None, gs.config.ai)
+    large_score = score_move(cruiser, target.position, gs, large_force, {2: target}, model, None, gs.config.ai)
+
+    assert large_score > small_score
 
 
 def test_score_move_attack_term_is_zero_at_an_empty_hex():
@@ -228,8 +278,52 @@ def test_cohesion_term_measures_against_the_flagship_not_the_nearest_teammate():
 
     # 8 hexes from the carrier, 4 over the separation budget -- a real
     # penalty, not the ~0 the old nearest-teammate (distance 1) check
-    # would have given it.
-    assert score == -4.0
+    # would have given it: -4.0 for the 4 hexes beyond the cap, plus
+    # -1.2 (4 hexes within the cap * _FOLLOW_LEADER_PULL_SCALE) for the
+    # mild, continuous pull that applies even inside the cap -- see
+    # _cohesion_term's own docstring.
+    assert score == -5.2
+
+
+def test_cohesion_term_rewards_closing_the_gap_even_within_the_separation_cap():
+    # Real example (game85): a carrier (the flagship) pushed 5+ hexes
+    # ahead over several turns while its escorts sat at their exact
+    # starting hexes the whole time, each already within the old cap and
+    # so getting zero further credit for closing in behind it. A ship
+    # moving to a hex closer to the flagship -- still well within the
+    # cap either way -- must now score strictly better than one moving
+    # to a hex farther away.
+    board = _sea_board(radius=15)
+    config = _config(ai=_zeroed_ai_config(move_score_cohesion_weight=1.0, task_force_max_separation=4))
+    carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    battleship = _ship(AxialCoord(3, 0), ShipKind.BATTLESHIP, PLAYER_A, 2)
+    gs = _game_state(board, [carrier, battleship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    closer = score_move(battleship, AxialCoord(1, 0), gs, force, {}, model, None, config.ai)
+    farther = score_move(battleship, AxialCoord(3, 0), gs, force, {}, model, None, config.ai)
+
+    assert closer > farther
+
+
+def test_cohesion_term_penalty_is_continuous_across_the_separation_cap():
+    # The mild in-cap pull and the steeper beyond-cap penalty must meet
+    # exactly at the cap -- no discontinuous jump right at the boundary,
+    # just a change in slope.
+    board = _sea_board(radius=15)
+    config = _config(ai=_zeroed_ai_config(move_score_cohesion_weight=1.0, task_force_max_separation=4))
+    carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    battleship = _ship(AxialCoord(4, 0), ShipKind.BATTLESHIP, PLAYER_A, 2)
+    gs = _game_state(board, [carrier, battleship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    at_cap = score_move(battleship, AxialCoord(4, 0), gs, force, {}, model, None, config.ai)  # gap 4
+    one_beyond = score_move(battleship, AxialCoord(5, 0), gs, force, {}, model, None, config.ai)  # gap 5
+
+    assert at_cap == -4 * 0.3
+    assert one_beyond == -4 * 0.3 - 1.0
 
 
 # -- score_move: exposure -----------------------------------------------
@@ -418,6 +512,41 @@ def test_score_move_exposure_still_favors_retreating_when_truly_outmatched():
     assert backward > stay > forward
 
 
+def test_score_move_exposure_uses_the_ships_own_hp_not_the_groups_pooled_hp():
+    # Regression test for a real self-play review finding (game79 turn
+    # 3): a battleship at 4 hp, surrounded by a believed threat, scored
+    # as only ~9% outmatched -- because _outmatch_fraction's own "how
+    # long do I survive" half pooled this ship's hp together with its
+    # healthy teammates' hp into one combined number, which could absorb
+    # the threat's damage for a while even though *this* ship personally
+    # cannot. A teammate's own hp doesn't protect this ship from being
+    # the one actually targeted and killed, so it must not change this
+    # ship's own exposure at all -- confirmed by swapping the *same*
+    # nearby teammate between full health and equally wounded: its
+    # damage output (which legitimately helps kill the threat faster,
+    # and so should still matter) is unchanged either way, isolating hp
+    # as the only variable.
+    board = _sea_board(radius=15)
+    config = _config(ai=_zeroed_ai_config(move_score_exposure_weight=1.0))
+    wounded = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1, hp=4)
+    teammate = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_A, 2, hp=12)
+    threats = [
+        _ship(AxialCoord(1, 1), ShipKind.BATTLESHIP, PLAYER_B, 3),
+        _ship(AxialCoord(1, -1), ShipKind.BATTLESHIP, PLAYER_B, 4),
+    ]
+    gs = _game_state(board, [wounded, teammate, *threats], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    for threat in threats:
+        model.observe_ship_state(threat.id, ShipKind.BATTLESHIP, threat.position, threat.current_hp, gs)
+
+    score_with_healthy_teammate = score_move(wounded, wounded.position, gs, force, {}, model, None, config.ai)
+    teammate.current_hp = 4  # same position, same damage output -- only its own hp changes
+    score_with_equally_wounded_teammate = score_move(wounded, wounded.position, gs, force, {}, model, None, config.ai)
+
+    assert score_with_healthy_teammate == score_with_equally_wounded_teammate
+
+
 def test_score_move_exposure_outmatch_check_only_counts_nearby_backup():
     # Regression test for a real self-play review finding (game75):
     # individual ships in the same force reached contradictory
@@ -456,6 +585,72 @@ def test_score_move_exposure_outmatch_check_only_counts_nearby_backup():
     # paper strength), discounting exposure to ~0 -- essentially no
     # caution at all for a ship about to be alone against a battleship.
     assert score < -3.0
+
+
+# -- score_move: own port -------------------------------------------------
+
+
+def test_own_port_term_penalizes_landing_on_an_already_controlled_port():
+    # Real playtest finding: a patrol boat wandered onto its own,
+    # already-controlled, undefended port for no reason -- which, at the
+    # time, silently blocked that port's own production for as long as
+    # it sat there (see the same-session production-rule fix: points
+    # now keep banking while occupied, but the hex still can't spawn a
+    # ship onto itself while occupied, so there's still no good reason
+    # to park there unprompted).
+    board = _sea_board()
+    board.tiles[AxialCoord(2, 0)] = Tile(
+        coord=AxialCoord(2, 0), terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A
+    )
+    config = _config(ai=_zeroed_ai_config(move_score_own_port_weight=1.0))
+    patrol_boat = _ship(AxialCoord(0, 0), ShipKind.PATROL_BOAT, PLAYER_A, 1)
+    gs = _game_state(board, [patrol_boat], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(patrol_boat, AxialCoord(2, 0), gs, force, {}, model, None, config.ai)
+
+    assert score < 0.0
+
+
+def test_own_port_term_does_not_penalize_capturing_an_enemy_port():
+    # The opposite situation -- a port that ISN'T already this ship's
+    # own -- is a deliberate goal, not self-sabotage, and must be
+    # unaffected.
+    board = _sea_board()
+    board.tiles[AxialCoord(2, 0)] = Tile(
+        coord=AxialCoord(2, 0), terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B
+    )
+    config = _config(ai=_zeroed_ai_config(move_score_own_port_weight=1.0))
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [battleship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(battleship, AxialCoord(2, 0), gs, force, {}, model, None, config.ai)
+
+    assert score == 0.0
+
+
+def test_own_port_term_does_not_penalize_a_damaged_ship():
+    # Sitting at a controlled port while damaged is useful (tla.
+    # production.run_production's own in-port repair), not
+    # self-sabotage -- even though NaivePolicy doesn't yet seek repair
+    # out deliberately, a ship that ends up there anyway shouldn't be
+    # steered away from an opportunistic heal.
+    board = _sea_board()
+    board.tiles[AxialCoord(2, 0)] = Tile(
+        coord=AxialCoord(2, 0), terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A
+    )
+    config = _config(ai=_zeroed_ai_config(move_score_own_port_weight=1.0))
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1, hp=6)  # damaged (full hp is 12)
+    gs = _game_state(board, [battleship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(battleship, AxialCoord(2, 0), gs, force, {}, model, None, config.ai)
+
+    assert score == 0.0
 
 
 # -- score_move: vision -------------------------------------------------
@@ -589,6 +784,59 @@ def test_rearguard_term_does_not_drag_an_already_far_ahead_ship_backward():
 
 
 # -- plan_force_movement_scored ------------------------------------------
+
+
+def test_round_robin_order_moves_the_carrier_before_the_battleship():
+    # Regression test for a real self-play review finding (game78 turn
+    # 3): a carrier and battleship were both priority-tied for round-
+    # robin purposes, so the tie broke by raw ship id -- which has
+    # nothing to do with scouting value. The battleship (id 1, lower)
+    # moved first, advancing "blind" into the heart of the enemy fleet,
+    # while the carrier (materially wider vision) hadn't moved yet to
+    # reveal anything it could have reacted to. Deliberately gives the
+    # battleship the lower id here, so the old id-based tiebreak would
+    # have put it first -- confirming the fix is about kind, not id.
+    board = _sea_board()
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    carrier = _ship(AxialCoord(1, 0), ShipKind.CARRIER, PLAYER_A, 2)
+    gs = _game_state(board, [battleship, carrier])
+
+    assert _round_robin_order([1, 2], gs) == [2, 1]
+
+
+def test_plan_force_movement_scored_lets_the_carrier_reveal_before_the_battleship_commits():
+    # The practical payoff of carrier-before-battleship ordering: since
+    # the carrier moves first, whatever its move reveals is already
+    # visible to the battleship's own plan, built fresh via the existing
+    # replan-on-new-sighting mechanism (see
+    # test_plan_force_movement_scored_replans_on_a_new_sighting_mid_execution)
+    # -- not the stale, enemy-blind picture from before anyone moved.
+    # Battleship again given the lower id.
+    board = _sea_board()
+    battleship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    carrier = _ship(AxialCoord(1, 0), ShipKind.CARRIER, PLAYER_A, 2)
+    enemy = _ship(AxialCoord(5, 0), ShipKind.DESTROYER, PLAYER_B, 3)
+    gs = _game_state(board, [battleship, carrier, enemy])
+    force = TaskForce(
+        id=1, owner=PLAYER_A, member_ids={1, 2}, goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(8, 0))
+    )
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    revealed = False
+    moved_order: list[int] = []
+
+    def visible_enemies_fn():
+        return {3: enemy} if revealed else {}
+
+    def apply_move(ship: Ship, destination: AxialCoord) -> None:
+        nonlocal revealed
+        moved_order.append(ship.id)
+        ship.position = destination
+        ship.movement_remaining = 0
+        revealed = True  # this move "reveals" the enemy from here on
+
+    list(plan_force_movement_scored(gs, PLAYER_A, force, model, gs.config.ai, visible_enemies_fn, apply_move))
+
+    assert moved_order[0] == 2  # the carrier moved (and revealed) first, despite the higher id
 
 
 def test_plan_force_movement_scored_moves_every_living_member_exactly_once():
@@ -916,3 +1164,407 @@ def test_plan_force_movement_scored_refolds_the_revealing_ship_itself():
     # move revealed the enemy -- not just finalized for the rest of the
     # turn with movement still unspent.
     assert moves_applied.count(1) >= 2
+
+
+# -- score_move: fog proximity term -----------------------------------------
+
+
+def _fow_config(radius: int) -> FowConfig:
+    return FowConfig(enabled=True, ship_visibility_radius=radius, port_and_carrier_visibility_radius=radius)
+
+
+def test_nearest_unseen_distance_matches_the_vision_boundary():
+    # A single ship's vision is exactly hexes_in_range(ship.position, R) --
+    # by the hex triangle inequality, every hex within (R - D) of a
+    # destination D hexes from the ship is guaranteed inside that disk
+    # (so never the answer), while the hex exactly (R - D + 1) steps
+    # further out along the same ray sits exactly one step past the
+    # boundary -- not a coincidence, the exact geometry this function
+    # relies on.
+    board = _sea_board(radius=15)
+    config = Config(fow=_fow_config(radius=5), fleet=FleetConfig(counts={}))
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [ship], config)
+
+    assert _nearest_unseen_distance(gs, PLAYER_A, AxialCoord(4, 0), max_radius=4) == 2
+    assert _nearest_unseen_distance(gs, PLAYER_A, AxialCoord(3, 0), max_radius=4) == 3
+    assert _nearest_unseen_distance(gs, PLAYER_A, AxialCoord(2, 0), max_radius=4) == 4
+    # Fully inside vision with room to spare -- nothing within max_radius
+    # is unseen at all.
+    assert _nearest_unseen_distance(gs, PLAYER_A, AxialCoord(0, 0), max_radius=4) is None
+
+
+def test_fog_proximity_term_is_zero_with_fow_disabled():
+    board = _sea_board(radius=10)
+    config = _config(ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0))
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [ship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(ship, AxialCoord(4, 0), gs, force, {}, model, None, config.ai)
+
+    assert score == 0.0
+
+
+def test_fog_proximity_term_is_zero_when_nothing_is_unresolved():
+    board = _sea_board(radius=10)
+    config = Config(
+        fow=_fow_config(radius=5),
+        fleet=FleetConfig(counts={}),  # nothing left unaccounted for
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [ship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(ship, AxialCoord(4, 0), gs, force, {}, model, None, config.ai)
+
+    assert score == 0.0
+
+
+def test_fog_proximity_term_penalizes_proximity_to_unseen_territory():
+    board = _sea_board(radius=10)
+    config = Config(
+        fow=_fow_config(radius=5),
+        fleet=FleetConfig(counts={ShipKind.CRUISER: 2}),
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [ship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    near_fog_edge = score_move(ship, AxialCoord(4, 0), gs, force, {}, model, None, config.ai)  # nearest unseen: 2
+    well_inside_vision = score_move(ship, AxialCoord(0, 0), gs, force, {}, model, None, config.ai)  # nothing unseen nearby
+
+    assert near_fog_edge < 0.0
+    assert well_inside_vision == 0.0
+
+
+def test_fog_proximity_term_exempts_the_carrier():
+    # A carrier can resolve its own uncertainty before fully committing
+    # (port_and_carrier_visibility_radius) and still has movement left to
+    # retreat -- unlike a ship that would genuinely wander in blind, so
+    # this term shouldn't discourage it from approaching unseen territory
+    # at all. Same setup as the penalizing test above, but a carrier
+    # ends up at the exact same "nearest unseen: 2" hex.
+    board = _sea_board(radius=10)
+    config = Config(
+        fow=_fow_config(radius=5),
+        fleet=FleetConfig(counts={ShipKind.CRUISER: 2}),
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    gs = _game_state(board, [carrier], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    score = score_move(carrier, AxialCoord(4, 0), gs, force, {}, model, None, config.ai)
+
+    assert score == 0.0
+
+
+def test_fog_proximity_term_discounts_for_local_backup():
+    # User's own design: "having potential enemies is a lot less scary
+    # if your friends are there to back you up... a solitary ship is
+    # better off not wandering into danger." A second battleship right
+    # at the candidate destination must discount the penalty versus the
+    # same ship moving there alone. ship_visibility_radius deliberately
+    # much smaller than port_and_carrier_visibility_radius here -- a
+    # non-carrier ship's own ordinary vision shouldn't already cover the
+    # whole fog check radius, or there's nothing left near the
+    # destination to ever read as unseen in the first place.
+    board = _sea_board(radius=10)
+    config = Config(
+        fow=FowConfig(enabled=True, ship_visibility_radius=1, port_and_carrier_visibility_radius=1),
+        fleet=FleetConfig(counts={ShipKind.BATTLESHIP: 2}),
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    backup = _ship(AxialCoord(4, 0), ShipKind.BATTLESHIP, PLAYER_A, 2)
+
+    gs_alone = _game_state(board, [ship], config)
+    alone = score_move(
+        ship, AxialCoord(4, 0), gs_alone, TaskForce(id=1, owner=PLAYER_A, member_ids={1}),
+        {}, EnemyModel(gs_alone, PLAYER_A, PLAYER_B), None, config.ai,
+    )
+
+    gs_backed = _game_state(board, [ship, backup], config)
+    backed = score_move(
+        ship, AxialCoord(4, 0), gs_backed, TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}),
+        {}, EnemyModel(gs_backed, PLAYER_A, PLAYER_B), None, config.ai,
+    )
+
+    assert alone < backed < 0.0
+
+
+def test_fog_proximity_term_scales_with_overall_force_balance():
+    # User's own design: "if the AI is ahead in ships it can be more
+    # aggressive, if behind, more conservative." Extra teammates far
+    # from the destination (well outside task_force_threat_radius, so
+    # they don't change the *local* backup discount above) must still
+    # discount the term further, purely by shifting the force's overall
+    # balance against the whole believed enemy fleet.
+    board = _sea_board(radius=20)
+    config = Config(
+        fow=FowConfig(enabled=True, ship_visibility_radius=1, port_and_carrier_visibility_radius=1),
+        fleet=FleetConfig(counts={ShipKind.BATTLESHIP: 2}),
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    backup = _ship(AxialCoord(4, 0), ShipKind.BATTLESHIP, PLAYER_A, 2)
+    far_teammates = [
+        _ship(AxialCoord(-15, 0), ShipKind.BATTLESHIP, PLAYER_A, 100 + i) for i in range(5)
+    ]
+
+    gs_behind = _game_state(board, [ship, backup], config)
+    behind = score_move(
+        ship, AxialCoord(4, 0), gs_behind, TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}),
+        {}, EnemyModel(gs_behind, PLAYER_A, PLAYER_B), None, config.ai,
+    )
+
+    gs_ahead = _game_state(board, [ship, backup, *far_teammates], config)
+    force_ahead = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2, *(s.id for s in far_teammates)})
+    ahead = score_move(
+        ship, AxialCoord(4, 0), gs_ahead, force_ahead,
+        {}, EnemyModel(gs_ahead, PLAYER_A, PLAYER_B), None, config.ai,
+    )
+
+    assert behind < ahead < 0.0
+
+
+def test_fog_proximity_term_grows_with_more_unresolved_ships():
+    # Both scenarios must still genuinely outmatch the lone acting ship
+    # (see test_fog_proximity_term_discounts_for_local_backup below) --
+    # a weak-enough unresolved pool now reads as no real worst-case
+    # threat at all and zeroes the term outright, by design.
+    board = _sea_board(radius=10)
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+
+    config_light = Config(
+        fow=_fow_config(radius=5),
+        fleet=FleetConfig(counts={ShipKind.BATTLESHIP: 2}),
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    gs_light = _game_state(board, [ship], config_light)
+    light = score_move(ship, AxialCoord(4, 0), gs_light, force, {}, EnemyModel(gs_light, PLAYER_A, PLAYER_B), None, config_light.ai)
+
+    config_heavy = Config(
+        fow=_fow_config(radius=5),
+        fleet=FleetConfig(counts={ShipKind.BATTLESHIP: 5, ShipKind.CRUISER: 5}),
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    gs_heavy = _game_state(board, [ship], config_heavy)
+    heavy = score_move(ship, AxialCoord(4, 0), gs_heavy, force, {}, EnemyModel(gs_heavy, PLAYER_A, PLAYER_B), None, config_heavy.ai)
+
+    assert heavy < light < 0.0
+
+
+def test_fog_proximity_term_tiers_down_with_distance_from_the_fog_edge():
+    board = _sea_board(radius=10)
+    config = Config(
+        fow=_fow_config(radius=5),
+        fleet=FleetConfig(counts={ShipKind.CRUISER: 2}),
+        ai=_zeroed_ai_config(move_score_fog_proximity_weight=1.0),
+    )
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [ship], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    closest = score_move(ship, AxialCoord(4, 0), gs, force, {}, model, None, config.ai)  # nearest unseen: 2
+    middle = score_move(ship, AxialCoord(3, 0), gs, force, {}, model, None, config.ai)  # nearest unseen: 3
+    farthest = score_move(ship, AxialCoord(2, 0), gs, force, {}, model, None, config.ai)  # nearest unseen: 4
+
+    assert closest < middle < farthest < 0.0
+
+
+# -- _plan_moves: carrier hop-by-hop retreat ---------------------------------
+
+
+def test_plan_moves_retreats_a_carrier_that_hops_into_newly_revealed_danger():
+    # Real example (game86): a carrier committed its whole multi-hex move
+    # in one plan built against a single stale visible_enemies/model
+    # snapshot from before any of its own hops, then was sunk the very
+    # next turn by a battleship/cruiser pair that snapshot had no way to
+    # see coming. Here, an enemy battleship sits just outside the
+    # carrier's starting vision (port_and_carrier_visibility_radius=2,
+    # distance 3) but within it from the carrier's first planned hop
+    # (distance 2) -- and within the enemy's own next-turn reach of that
+    # hop. The carrier must retreat back to its start rather than
+    # continuing toward a goal far beyond the danger.
+    board = _sea_board(radius=15)
+    config = Config(
+        fow=FowConfig(enabled=True, ship_visibility_radius=1, port_and_carrier_visibility_radius=2),
+        fleet=FleetConfig(counts={}),
+        ai=_zeroed_ai_config(move_score_goal_weight=1.0),
+    )
+    carrier = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    enemy = _ship(AxialCoord(3, 0), ShipKind.BATTLESHIP, PLAYER_B, 2)
+    gs = _game_state(board, [carrier, enemy], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    goal_field = sea_distance_field(gs, AxialCoord(12, 0))  # reachable within the radius-15 board
+
+    plan, _ = _plan_moves(gs, force, {1}, model, config.ai, {}, goal_field)
+
+    # Took exactly one hop forward, saw the enemy from there, retreated
+    # exactly one hop back -- not all the way to (0, 0) (that would mean
+    # it never advanced at all), and nowhere near the enemy's own reach.
+    assert plan[1] == AxialCoord(0, 0)
+    # Real positions must be restored afterward -- _plan_moves only ever
+    # plans, never actually moves anyone (see its own docstring).
+    assert carrier.position == AxialCoord(0, 0)
+
+
+# -- plan_force_movement_scored: base_hex staging ---------------------------
+
+
+def test_plan_force_movement_scored_heads_to_base_hex_before_the_real_goal():
+    # User's own design: a force heads for its own staging point first,
+    # with room to actually assemble, rather than departing straight
+    # from a cramped home port toward its real, far-off objective.
+    board = _sea_board(radius=15)
+    config = _config(ai=AiConfig())
+    ship = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [ship], config)
+    force = TaskForce(
+        id=1, owner=PLAYER_A, member_ids={1},
+        goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(10, 0)), base_hex=AxialCoord(3, 0),
+    )
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    def apply_move(s: Ship, dest: AxialCoord) -> None:
+        s.position = dest
+        s.movement_remaining -= 1
+
+    list(plan_force_movement_scored(gs, PLAYER_A, force, model, gs.config.ai, lambda: {}, apply_move))
+
+    # 4 movement available, base_hex only 3 away, the real goal 10 away --
+    # stops right at base_hex rather than continuing on toward the goal
+    # with its last point (continuing past would only increase distance
+    # to the hex it's actually being scored against this turn).
+    assert ship.position == AxialCoord(3, 0)
+
+
+def test_plan_force_movement_scored_pursues_the_real_goal_once_base_hex_is_reached():
+    board = _sea_board(radius=15)
+    config = _config(ai=AiConfig())
+    ship = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    gs = _game_state(board, [ship], config)
+    force = TaskForce(
+        id=1, owner=PLAYER_A, member_ids={1},
+        goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(10, 0)), base_hex=AxialCoord(0, 0),
+    )
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    def apply_move(s: Ship, dest: AxialCoord) -> None:
+        s.position = dest
+        s.movement_remaining -= 1
+
+    list(plan_force_movement_scored(gs, PLAYER_A, force, model, gs.config.ai, lambda: {}, apply_move))
+
+    # Already within _BASE_HEX_ARRIVAL_RADIUS of base_hex -- advances
+    # toward the real goal instead, using its full movement budget.
+    assert ship.position == AxialCoord(5, 0)
+
+
+# -- carrier assist reserve (_assist_attacks_with_reserved_carriers) --------
+
+
+def test_single_reserved_carrier_assist_flips_a_declined_tie_into_a_secured_kill():
+    # Attacker and defender are both battleships -- a plain tie
+    # (3 rounds to kill either way), not worth taking since neither
+    # outcosts the other. One carrier's +1 bonus damage drops the
+    # attacker's own rounds-to-kill-them to 2, a clean win.
+    board = _sea_board(radius=10)
+    attacker = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    defender = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_B, 2, hp=9)
+    carrier = _ship(AxialCoord(4, 0), ShipKind.CARRIER, PLAYER_A, 3)
+    config = _config(ai=AiConfig(carrier_assist_reserve_hexes=2))
+    gs = _game_state(board, [attacker, defender, carrier], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 3})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    plan, _ = _plan_moves(gs, force, {1, 3}, model, config.ai, {2: defender}, None)
+
+    assert plan[1] == AxialCoord(1, 0)  # attacker still goes in for the kill
+    assert distance(plan[3], defender.position) <= config.combat.ac_bonus_radius
+    assert plan[3] != carrier.position  # actually spent its reserve to get there
+
+
+def test_reserved_carrier_assist_is_declined_when_it_would_not_secure_the_kill():
+    # Same shape, but the defender has enough hp that even a single
+    # carrier's +1 bonus still leaves it a tie -- not worth exposing the
+    # carrier for, so it should stay exactly where it started.
+    board = _sea_board(radius=10)
+    attacker = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    defender = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_B, 2, hp=11)
+    carrier = _ship(AxialCoord(4, 0), ShipKind.CARRIER, PLAYER_A, 3)
+    config = _config(ai=AiConfig(carrier_assist_reserve_hexes=2))
+    gs = _game_state(board, [attacker, defender, carrier], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 3})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    plan, _ = _plan_moves(gs, force, {1, 3}, model, config.ai, {2: defender}, None)
+
+    assert plan[3] == carrier.position  # declined -- not worth the exposure
+
+
+def test_two_reserved_carriers_stack_to_secure_a_kill_neither_alone_would():
+    # The user's own example: one carrier's assist alone (dpr 5, 11 hp ->
+    # still 3 rounds, a tie) isn't enough, but a second one stacked on
+    # top (dpr 6 -> 2 rounds) is.
+    board = _sea_board(radius=10)
+    attacker = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    defender = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_B, 2, hp=11)
+    carrier_a = _ship(AxialCoord(4, 0), ShipKind.CARRIER, PLAYER_A, 3)
+    carrier_b = _ship(AxialCoord(0, 4), ShipKind.CARRIER, PLAYER_A, 5)
+    config = _config(ai=AiConfig(carrier_assist_reserve_hexes=2))
+    gs = _game_state(board, [attacker, defender, carrier_a, carrier_b], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 3, 5})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    plan, _ = _plan_moves(gs, force, {1, 3, 5}, model, config.ai, {2: defender}, None)
+
+    assert distance(plan[3], defender.position) <= config.combat.ac_bonus_radius
+    assert distance(plan[5], defender.position) <= config.combat.ac_bonus_radius
+
+
+def test_reserved_carrier_assist_never_walks_into_a_newly_visible_threat():
+    # The same assist opportunity as the single-carrier test, but the
+    # only hex that would put the carrier in ac_bonus_radius is itself
+    # reachable next turn by a dangerous visible enemy -- _carrier_newly_
+    # threatened must veto it, same as any other carrier hop in this
+    # module, leaving the carrier right where it started.
+    board = _sea_board(radius=10)
+    attacker = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    defender = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_B, 2, hp=9)
+    carrier = _ship(AxialCoord(4, 0), ShipKind.CARRIER, PLAYER_A, 3)
+    threat = _ship(AxialCoord(2, 1), ShipKind.CRUISER, PLAYER_B, 4)
+    config = _config(ai=AiConfig(carrier_assist_reserve_hexes=2))
+    gs = _game_state(board, [attacker, defender, carrier, threat], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 3})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    plan, _ = _plan_moves(gs, force, {1, 3}, model, config.ai, {2: defender, 4: threat}, None)
+
+    assert plan[3] == carrier.position
+
+
+def test_carrier_assist_reserve_disabled_by_default_zero_is_a_pure_no_op():
+    board = _sea_board(radius=10)
+    attacker = _ship(AxialCoord(0, 0), ShipKind.BATTLESHIP, PLAYER_A, 1)
+    defender = _ship(AxialCoord(1, 0), ShipKind.BATTLESHIP, PLAYER_B, 2, hp=9)
+    carrier = _ship(AxialCoord(4, 0), ShipKind.CARRIER, PLAYER_A, 3)
+    config = _config(ai=AiConfig(carrier_assist_reserve_hexes=0))
+    gs = _game_state(board, [attacker, defender, carrier], config)
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 3})
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    plan, _ = _plan_moves(gs, force, {1, 3}, model, config.ai, {2: defender}, None)
+
+    assert plan[3] == carrier.position

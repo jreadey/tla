@@ -17,10 +17,24 @@ from pathlib import Path
 # codec check.
 warnings.filterwarnings("ignore", message="FFmpeg release version not found.*", module="pyglet.media.codecs")
 
-from tla.config import Config
+from tla.config import Config, FleetConfig
 from tla.game_state import new_game
 from tla.rendering.app import compute_default_map_size, run
+from tla.ship import ShipKind
 from tla.tile import PLAYER_A, PLAYER_B
+
+# Command-line fleet overrides (--BB/--CV/--CA/--DD/--SS/--PB): the hull
+# classification symbols a naval player already thinks in (this project's
+# own replay/log analysis has used exactly these -- "BB2", "CV4", "SS9" --
+# throughout), rather than spelling out each ShipKind's full name as a flag.
+_FLEET_FLAGS: dict[str, ShipKind] = {
+    "BB": ShipKind.BATTLESHIP,
+    "CV": ShipKind.CARRIER,
+    "CA": ShipKind.CRUISER,
+    "DD": ShipKind.DESTROYER,
+    "SS": ShipKind.SUBMARINE,
+    "PB": ShipKind.PATROL_BOAT,
+}
 
 
 def main() -> None:
@@ -56,12 +70,58 @@ def main() -> None:
         "Pass alongside --replay -- this path gets saved in the replay log, so replay_gui.py <replay> "
         "alone finds it automatically, no need to pass it again.",
     )
+    for flag, kind in _FLEET_FLAGS.items():
+        parser.add_argument(
+            f"--{flag}",
+            type=int,
+            default=None,
+            metavar="N",
+            help=f"Starting count of {kind.value} per side (overrides --config's own fleet count for "
+            "just this kind). Any ship-count flag given on the command line overrides --config's fleet "
+            "entirely -- every kind not also given a flag falls back to 1, not whatever --config set, "
+            "so e.g. --BB 3 --SS 2 alone starts each side with 3 battleships, 2 submarines, and 1 of "
+            "every other kind. Omit every one of these flags to leave --config's own fleet (or its "
+            "default of 1 each) untouched.",
+        )
+    parser.add_argument(
+        "--log-enemy-beliefs",
+        action="store_true",
+        help="Include each AI-controlled side's full EnemyModel belief (tracked ships plus every "
+        "unresolved kind pool's diffusing field) in the --replay log, under each half-turn's "
+        "'enemy_beliefs' field. Off by default -- unlike --belief, this writes straight into the "
+        "(human-reviewed) replay JSONL, and a kind pool's field scales with board size and how long "
+        "it's gone unsighted.",
+    )
+    parser.add_argument(
+        "--show-help",
+        action="store_true",
+        help="Start the game with the help overlay (controls, then a units/stats page -- toggle with "
+        "H, switch pages with Left/Right) already open.",
+    )
+    parser.add_argument(
+        "--turn-timer",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="Give each human player's own movement phase a thinking-time limit, in seconds -- when it "
+        "runs out, ready or not, it's the next player's turn (an in-progress ship drag is aborted, not "
+        "committed). Overrides --config's own 'timer.seconds'. Omit, or pass 0, for unlimited time "
+        "(the default) -- never applies to an AI-controlled seat.",
+    )
     args = parser.parse_args()
 
     config = Config.load(args.config)
+    fleet_flag_values = {kind: getattr(args, flag) for flag, kind in _FLEET_FLAGS.items()}
+    if any(count is not None for count in fleet_flag_values.values()):
+        config = replace(
+            config,
+            fleet=FleetConfig(counts={kind: count if count is not None else 1 for kind, count in fleet_flag_values.items()}),
+        )
     if args.ai is not None:
         ai_player = {"a": PLAYER_A, "b": PLAYER_B}[args.ai]
         config = replace(config, player_kinds={**config.player_kinds, ai_player: "ai"})
+    if args.turn_timer is not None:
+        config = replace(config, timer=replace(config.timer, seconds=args.turn_timer))
 
     # Auto-fit the map to the current screen so the whole thing is visible
     # without panning, unless the chosen config file explicitly pins a map
@@ -82,7 +142,14 @@ def main() -> None:
     print(f"Map size: {config.map.width}x{config.map.height} hexes (fit to your screen)")
 
     game_state = new_game(config, seed)
-    run(game_state, replay_path=args.replay, enemy_belief_path=args.belief, seed=seed)
+    run(
+        game_state,
+        replay_path=args.replay,
+        enemy_belief_path=args.belief,
+        log_enemy_beliefs=args.log_enemy_beliefs,
+        seed=seed,
+        show_help=args.show_help,
+    )
 
 
 if __name__ == "__main__":

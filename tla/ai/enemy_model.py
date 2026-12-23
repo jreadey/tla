@@ -33,7 +33,7 @@ model never runs while that battle_log still exists. `observe_ship_state`/
 `observe_ship_sunk` close this: `NaivePolicy` owns both players' models, so
 right after either player's own `plan_movement` call -- while their
 battle_log is still populated -- it hands every entry they generated to the
-*other* player's model too (see `NaivePolicy._reconcile_defender_belief`).
+*other* player's model too (see `NaivePolicy.reconcile_defender_belief`).
 Being attacked reveals the attacker the same way spotting it would; a
 defender obviously knows who and where just hit them. Between that and each
 model's own `_observe_own_attacks`, every battle_log entry updates the
@@ -620,3 +620,90 @@ class EnemyModel:
             total_hp += pool.count * stats.hp
             total_damage += pool.count * stats.damage
         return total_hp, total_damage
+
+    def unresolved_strength(self, kinds: frozenset[ShipKind] | None = None) -> tuple[int, int]:
+        """(total hp, total damage-per-round) across every enemy ship not
+        yet individually resolved -- known only anonymously through a
+        `KindPool`, never a `TrackedShip`. The complement of `expected_
+        strength`'s tracked half; same full-stats-hp least-wrong default.
+
+        Used by `tla.ai.move_scoring._fog_proximity_term`: `expected_
+        strength_near`'s diffused field is an *average* concentration
+        estimate -- thin by construction whenever many unresolved ships
+        could be spread across a wide reachable area (exactly what made
+        it read a hex as safe in a real replay review, game82 turn 3,
+        despite 7 of the opponent's ships still being entirely
+        unaccounted for). Proximity to currently-unseen territory is a
+        different, worst-case-flavored signal instead: any one of those
+        still-anonymous ships could genuinely be concentrated just out of
+        sight, which an averaged field can't flag on its own -- so that
+        term weighs the *whole* unresolved total against how close a
+        candidate hex sits to the fog's edge, not how thin this model's
+        own diffusion happens to have spread things."""
+        total_hp = 0
+        total_damage = 0
+        for pool in self._pools.values():
+            if kinds is not None and pool.kind not in kinds:
+                continue
+            stats = self._ship_stats[pool.kind]
+            total_hp += pool.count * stats.hp
+            total_damage += pool.count * stats.damage
+        return total_hp, total_damage
+
+    def belief_snapshot(self) -> dict:
+        """JSON-serializable dump of exactly what this model currently
+        believes, for `tla.replay`'s optional replay logging -- same
+        motivation as `tla.ai.policy.NaivePolicy.posture_snapshot_for`
+        (see that method's own docstring): reconstructing this after the
+        fact from the rest of the replay log is lossy, so logging it
+        directly avoids the reconstruction. Concretely closes a gap a
+        replay review (game81, turn 3) hit hard -- a cold, same-turn-only
+        `EnemyModel` built from nothing but that turn's `enemy_ships_
+        visible_to` wrongly read a candidate hex as nearly undefended,
+        when the real model's `expected_strength_near` at that same hex
+        was almost entirely `KindPool` mass (unseen, never-yet-sighted
+        ships, diffused from their likely starting area) that a fresh
+        model has no way to know about.
+
+        `tracked` -- one entry per individually-resolved enemy ship,
+        exactly `TrackedShip`'s own fields (`currently_certain` is
+        `field is None`: no diffusion uncertainty at all, we know exactly
+        where it is right now).
+
+        `pools` -- one entry per `ShipKind` with any ships left unresolved
+        (`count` > 0), each carrying its belief field as a sparse list of
+        `[q, r, mass]` triples -- only cells with mass >= 0.001, rounded to
+        4 decimals, to stay compact: a pool's mass stays concentrated over
+        a bounded, reachable area even after many turns of diffusion (see
+        `tla.ai.hexfield.HexField.diffuse_step`), so this omits far more
+        near-zero cells than it keeps in practice. Together with `count`,
+        this is everything `expected_strength_near`/`mass_near` read from
+        a `KindPool` -- enough to recompute either exactly for any hex, not
+        just the one a ship actually moved to."""
+        tracked = [
+            {
+                "ship_id": t.ship_id,
+                "kind": t.kind.value,
+                "last_seen_turn": t.last_seen_turn,
+                "last_seen_position": [t.last_seen_position.q, t.last_seen_position.r],
+                "last_known_hp": t.last_known_hp,
+                "last_known_surfaced": t.last_known_surfaced,
+                "currently_certain": t.field is None,
+            }
+            for t in self._tracked.values()
+        ]
+        pools = []
+        for pool in self._pools.values():
+            if pool.count <= 0:
+                continue
+            mass = []
+            rows, cols = pool.field.values.shape
+            for row in range(rows):
+                for col in range(cols):
+                    value = float(pool.field.values[row, col])
+                    if value < 1e-3:
+                        continue
+                    coord = self._geometry.to_coord(row, col)
+                    mass.append([coord.q, coord.r, round(value, 4)])
+            pools.append({"kind": pool.kind.value, "count": pool.count, "mass": mass})
+        return {"tracked": tracked, "pools": pools}

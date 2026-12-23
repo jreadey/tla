@@ -12,7 +12,9 @@ from tla.ai.task_force import (
     _pullback_waypoint,
     apply_defensive_port_priority,
     assign_goal,
+    base_hex_reached,
     block_hex_toward,
+    choose_base_hex,
     compute_carrier_defense_directives,
     compute_port_defense_directives,
     find_chokepoint,
@@ -284,6 +286,87 @@ def test_find_chokepoint_returns_none_without_ports_for_both_sides():
     assert find_chokepoint(gs) is None
 
 
+def test_choose_base_hex_prefers_open_water_within_the_friendly_window():
+    # path[2] is the only hex in the friendly window (path[:4], since
+    # window_end = ceil(10 * 1/3) = 4) surrounded by genuinely open sea;
+    # the rest of the window only gets credit from overlapping the edge
+    # of that same open patch (confirmed directly: 23/30/37/31 openness
+    # for path[0..3]) -- still a clean, unique winner.
+    path = [AxialCoord(q, 0) for q in range(10)]
+    sea = set(path) | set(hexes_in_range(AxialCoord(2, 0), 3))
+
+    assert choose_base_hex(path, sea) == AxialCoord(2, 0)
+
+
+def test_choose_base_hex_never_picks_outside_the_friendly_window():
+    # The most open hex on the whole route is far along it (near the
+    # enemy side) -- must still only ever consider path[:4].
+    path = [AxialCoord(q, 0) for q in range(12)]
+    sea = set(path) | set(hexes_in_range(AxialCoord(2, 0), 2)) | set(hexes_in_range(AxialCoord(9, 0), 5))
+
+    assert choose_base_hex(path, sea) in path[:4]
+
+
+def test_choose_base_hex_breaks_ties_toward_the_friendly_end():
+    # Fully uniform open sea -- every window candidate ties on openness,
+    # so the tiebreak (closer to the force's own end of the path) must
+    # decide it.
+    path = [AxialCoord(q, 0) for q in range(10)]
+    sea = set(hexes_in_range(AxialCoord(0, 0), 10))
+
+    assert choose_base_hex(path, sea) == path[0]
+
+
+def test_choose_base_hex_avoids_a_same_owner_forces_already_claimed_base_hex():
+    # Found via a direct visual review of several generated maps (the
+    # user's own base-hex atlas): on a larger map, multiple forces of
+    # the same player landed their bases on top of each other instead
+    # of spread across the territory. A second open patch, far enough
+    # from the first (>= _BASE_HEX_MIN_SEPARATION) for the two to
+    # coexist, must win once the first one is already claimed.
+    path = [AxialCoord(q, 0) for q in range(15)]
+    sea = set(path) | set(hexes_in_range(AxialCoord(0, 0), 2)) | set(hexes_in_range(AxialCoord(4, 0), 2))
+
+    assert choose_base_hex(path, sea) == AxialCoord(1, 0)  # unclaimed: the usual best-open pick
+    assert choose_base_hex(path, sea, frozenset({AxialCoord(0, 0)})) == AxialCoord(3, 0)
+
+
+def test_choose_base_hex_falls_back_to_the_window_when_nothing_clears_separation():
+    # A real base somewhere beats none at all, even packed in tight --
+    # if every window candidate is too close to an already-claimed base
+    # hex, fall back to the ordinary best-open pick rather than failing.
+    path = [AxialCoord(q, 0) for q in range(10)]
+    sea = set(path) | set(hexes_in_range(AxialCoord(2, 0), 3))
+    claimed = frozenset(path[:4])  # covers the whole friendly window
+
+    assert choose_base_hex(path, sea, claimed) == AxialCoord(2, 0)
+
+
+def test_assign_goal_spaces_out_sibling_forces_base_hexes():
+    # Two ports close together, same general heading from a shared
+    # starting point -- without separation, both forces' own "friendly
+    # third of the route" windows overlap almost entirely, and both
+    # independently pick the same single best-open hex (confirmed
+    # directly: they do, without this fix). With it, each actually ends
+    # up somewhere else along that shared corridor instead.
+    board = _sea_board(radius=14)
+    port_a = AxialCoord(13, 1)
+    port_b = AxialCoord(13, -1)
+    board.tiles[port_a] = Tile(coord=port_a, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B)
+    board.tiles[port_b] = Tile(coord=port_b, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B)
+    ship_1 = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 1)
+    ship_2 = _ship(AxialCoord(0, 0), ShipKind.CARRIER, PLAYER_A, 2)
+    gs = _game_state(board, [ship_1, ship_2])
+    force_1 = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+    force_2 = TaskForce(id=2, owner=PLAYER_A, member_ids={2})
+
+    assign_goal(force_1, gs, [force_1, force_2])
+    assign_goal(force_2, gs, [force_1, force_2])
+
+    assert force_1.base_hex is not None and force_2.base_hex is not None
+    assert distance(force_1.base_hex, force_2.base_hex) >= 3
+
+
 def test_assign_goal_targets_the_nearest_uncontrolled_port():
     board = _sea_board()
     near_port, far_port = AxialCoord(1, 0), AxialCoord(6, 0)
@@ -297,6 +380,35 @@ def test_assign_goal_targets_the_nearest_uncontrolled_port():
 
     assert force.goal == TaskForceGoal(kind=GoalKind.CAPTURE_PORT, target=near_port)
     assert force.turns_since_progress == 0
+
+
+def test_assign_goal_sets_base_hex_along_the_route_to_the_target():
+    board = _sea_board()
+    port = AxialCoord(6, 0)
+    board.tiles[port] = Tile(coord=port, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B)
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+
+    assign_goal(force, gs, [force])
+
+    # Uniform open sea in every direction from the force's own start --
+    # every candidate in the friendly window ties on openness, so this
+    # also exercises choose_base_hex's own tiebreak (closer to the
+    # force's own end) landing right back on its starting hex.
+    assert force.base_hex == AxialCoord(0, 0)
+
+
+def test_assign_goal_leaves_base_hex_untouched_when_no_goal_is_found():
+    board = _sea_board(radius=5)  # no ports, no chokepoint possible either
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, base_hex=AxialCoord(2, 0))
+
+    assign_goal(force, gs, [force])
+
+    assert force.goal is None
+    assert force.base_hex == AxialCoord(2, 0)
 
 
 def test_assign_goal_avoids_a_port_already_claimed_by_another_force():
@@ -601,6 +713,169 @@ def test_rally_point_returns_the_nearest_controlled_port():
     force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
 
     assert rally_point(force, gs) == near_port
+
+
+def test_rally_point_clamps_to_base_hex_when_it_would_retreat_past_it():
+    # User's own design: once a force has established itself out at its
+    # own base, a retreat shouldn't fall all the way back home again --
+    # it should hold at the base instead.
+    board = _sea_board(radius=10)
+    port = AxialCoord(-5, 0)  # home, well behind the base hex
+    board.tiles[port] = Tile(coord=port, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A)
+    ship = _ship(AxialCoord(3, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    goal = TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(8, 0))
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, goal=goal, base_hex=AxialCoord(3, 0))
+
+    assert rally_point(force, gs) == AxialCoord(3, 0)
+
+
+def test_rally_point_does_not_clamp_when_the_port_is_not_past_base_hex():
+    board = _sea_board(radius=10)
+    port = AxialCoord(5, 0)  # still ahead of the base hex, toward the goal
+    board.tiles[port] = Tile(coord=port, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A)
+    ship = _ship(AxialCoord(3, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    goal = TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(8, 0))
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, goal=goal, base_hex=AxialCoord(1, 0))
+
+    assert rally_point(force, gs) == port
+
+
+def test_base_hex_reached_true_without_a_base_hex():
+    board = _sea_board()
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1})
+
+    assert base_hex_reached(force, gs) is True
+
+
+def test_base_hex_reached_false_when_still_far():
+    board = _sea_board()
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, base_hex=AxialCoord(5, 0))
+
+    assert base_hex_reached(force, gs) is False
+
+
+def test_base_hex_reached_true_once_within_the_arrival_radius():
+    board = _sea_board()
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, base_hex=AxialCoord(2, 0))
+
+    assert base_hex_reached(force, gs) is True
+
+
+def test_base_hex_reached_requires_every_reachable_member_not_just_the_nearest():
+    # Real replay review (game94): with the old nearest-member check, one
+    # fast mover (almost always the flagship) reaching base_hex alone was
+    # enough to end staging for the *entire* force, even while most of it
+    # hadn't left port yet -- "whichever member is currently closest" is
+    # trivially satisfied by that one ship regardless of how far behind
+    # everyone else still is. The far member here hasn't arrived, so
+    # staging must not be considered over yet.
+    board = _sea_board(radius=10)
+    near = _ship(AxialCoord(1, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    far = _ship(AxialCoord(-8, 0), ShipKind.DESTROYER, PLAYER_A, 2)
+    gs = _game_state(board, [near, far])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}, base_hex=AxialCoord(0, 0))
+
+    assert base_hex_reached(force, gs) is False
+
+
+def test_base_hex_reached_true_once_every_member_has_arrived():
+    board = _sea_board(radius=10)
+    a = _ship(AxialCoord(1, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    b = _ship(AxialCoord(-1, 0), ShipKind.DESTROYER, PLAYER_A, 2)
+    gs = _game_state(board, [a, b])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}, base_hex=AxialCoord(0, 0))
+
+    assert base_hex_reached(force, gs) is True
+
+
+def test_base_hex_reached_ignores_a_member_stranded_somewhere_unreachable():
+    # One member genuinely cut off by sea (not a synthetic centroid
+    # artifact -- a real ship really can't get there) shouldn't hold the
+    # rest of the force hostage in staging forever; it's simply excluded
+    # from the "must have arrived" requirement, while a reachable member
+    # still far away correctly keeps staging active.
+    board = _sea_board(radius=10)
+    isolated = AxialCoord(10, 0)
+    for n in neighbors(isolated):
+        board.tiles.pop(n, None)  # cut it off from the rest of the sea
+    stranded = _ship(isolated, ShipKind.DESTROYER, PLAYER_A, 1)
+    still_far = _ship(AxialCoord(-8, 0), ShipKind.DESTROYER, PLAYER_A, 2)
+    gs = _game_state(board, [stranded, still_far])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}, base_hex=AxialCoord(0, 0))
+
+    assert base_hex_reached(force, gs) is False
+
+    near = _ship(AxialCoord(1, 0), ShipKind.DESTROYER, PLAYER_A, 2)
+    gs2 = _game_state(board, [stranded, near])
+    force2 = TaskForce(id=1, owner=PLAYER_A, member_ids={1, 2}, base_hex=AxialCoord(0, 0))
+
+    assert base_hex_reached(force2, gs2) is True
+
+
+def test_base_hex_reached_true_when_base_hex_is_unreachable_by_sea():
+    # The other half of the same regression: a force's real sea-route
+    # distance to its own base_hex can hit the unreachable sentinel
+    # outright once membership spreads wide enough for the (meaningless)
+    # centroid to round onto a disconnected pocket -- freezing the force
+    # in its staging phase forever, since _goal_progress_term reads the
+    # same flat, maximal penalty at every candidate hex once that
+    # happens. Treating "genuinely unreachable" as "reached" (give up
+    # staging, pursue the real goal instead) avoids that trap outright.
+    board = _sea_board(radius=10)
+    isolated = AxialCoord(10, 0)
+    for n in neighbors(isolated):
+        board.tiles.pop(n, None)  # cut it off from the rest of the sea
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(id=1, owner=PLAYER_A, member_ids={1}, base_hex=isolated)
+
+    assert base_hex_reached(force, gs) is True
+
+
+def test_record_task_force_progress_skips_a_force_still_staging_toward_base_hex():
+    # Real self-play regression (seed 2 and 6, configs/dev_scored.json):
+    # a force deliberately heading for base_hex instead of its real goal
+    # (see plan_force_movement_scored) must not be read as stalled just
+    # because distance to that real goal isn't improving yet -- that
+    # falsely tripped update_task_force_goals' stall-and-reassign path
+    # every few turns, forever, without the force ever actually
+    # progressing (previously-resolving seeds stalled past 1500 turns
+    # the moment base_hex shipped, until this fix).
+    board = _sea_board(radius=15)
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(
+        id=1, owner=PLAYER_A, member_ids={1},
+        goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(10, 0)), base_hex=AxialCoord(5, 0),
+    )
+
+    record_task_force_progress(gs, [force])
+    record_task_force_progress(gs, [force])
+
+    assert force.turns_since_progress == 0
+
+
+def test_record_task_force_progress_tracks_normally_once_base_hex_is_reached():
+    board = _sea_board(radius=15)
+    ship = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)
+    gs = _game_state(board, [ship])
+    force = TaskForce(
+        id=1, owner=PLAYER_A, member_ids={1},
+        goal=TaskForceGoal(GoalKind.CAPTURE_PORT, AxialCoord(10, 0)), base_hex=AxialCoord(1, 0),
+    )
+
+    record_task_force_progress(gs, [force])  # already within arrival radius -- establishes the baseline
+    record_task_force_progress(gs, [force])  # no movement since -- genuinely no progress
+
+    assert force.turns_since_progress == 1
 
 
 def test_rally_point_returns_none_without_any_controlled_ports():

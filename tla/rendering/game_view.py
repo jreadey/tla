@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import random
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
@@ -32,11 +34,14 @@ from tla.rendering.hex_render import (
     board_pixel_bounds,
     draw_board,
     draw_contour,
+    draw_explosion,
     draw_hex_highlight,
     draw_ships,
     draw_sunk_crossbar,
 )
+from tla.rendering.replay_view import ReplayView
 from tla.rendering.ship_glyphs import draw_ship_glyph
+from tla.rendering.sound import play as play_sound
 from tla.ship import Ship, ShipKind
 from tla.tile import PLAYER_A, PLAYER_B, PlayerId
 from tla.turn_manager import TurnManager
@@ -51,6 +56,39 @@ PORT_PANEL_HEADER_HEIGHT = 44.0
 # a single, automatic, non-interactive value -- see tla.production) --
 # this just keeps the title ("Port Production") from feeling cramped.
 PORT_PANEL_MIN_WIDTH = 230.0
+
+# Scoreboard (ship count / lost / total HP, both sides) -- see
+# _draw_scoreboard/_scoreboard_geometry. Full ground truth for both
+# players, same as tla.rendering.replay_view's own combat tally: neither
+# of these is actually fog-of-war-hidden information in this game (see
+# tla.ai.enemy_model's own module docstring -- kind/count/alive-or-sunk
+# are deterministic public information by design, and every battle is
+# strictly between the two players, so neither side ever loses a ship or
+# takes/deals damage without directly witnessing it; only *position* is
+# ever genuinely hidden).
+SCOREBOARD_BG_COLOR = (25, 25, 25, 235)
+SCOREBOARD_HEADER_BG_COLOR = (45, 45, 45, 235)
+SCOREBOARD_WIDTH = 230.0
+SCOREBOARD_HEADER_HEIGHT = 26.0
+SCOREBOARD_LINE_HEIGHT = 20.0
+SCOREBOARD_PADDING = 10.0
+SCOREBOARD_MARGIN = 14.0
+# Two-column layout: this much of the width is the row-label column
+# ("Ships"/"Lost"/"HP"); the rest splits evenly between Player A's and
+# Player B's own value columns. 1 (header strip) + 1 (column-header row,
+# "Player A"/"Player B") + 3 (one per stat) rows total.
+SCOREBOARD_LABEL_COL_WIDTH = 55.0
+SCOREBOARD_ROWS = 4
+# A dedicated row just below the header strip, for the surrender ("white
+# flag") icon -- see _draw_scoreboard_flag/_scoreboard_flag_rect. Added on
+# top of the header/padding/stat-row heights below (not carved out of an
+# existing row) so the rest of the panel stays exactly as roomy as before,
+# per the user's own ask not to leave it scrunched up.
+SCOREBOARD_FLAG_ROW_HEIGHT = 24.0
+SCOREBOARD_FLAG_SIZE = 16.0
+SCOREBOARD_FLAG_COLOR = (235, 235, 235)
+SCOREBOARD_FLAG_POLE_COLOR = (150, 150, 150)
+SCOREBOARD_FLAG_HOVER_BG_COLOR = (70, 70, 70, 220)
 
 
 @dataclass
@@ -93,6 +131,24 @@ class SunkMark:
 
     owners: set[PlayerId]
     opacity: float = 1.0
+
+
+@dataclass
+class Explosion:
+    """A brief, jagged burst drawn on the hex a ship just sank at (see
+    `_spawn_explosion`/`_draw_explosions`) -- purely so a sinking is easy
+    to spot, especially during a paced AI turn you're only half watching.
+    Expires on its own after `EXPLOSION_SECONDS`, fading out as it goes
+    (see `_update_explosions`); while any explosion is still playing,
+    `_advance_ai_turn` stays paused, same reasoning as (and on top of,
+    outlasting it if dismissed early) the click-to-dismiss `sunk_message`
+    pause. `radii` is a jagged polygon's per-vertex radius, as a fraction
+    of `hex_size` -- generated once at creation (see `_spawn_explosion`)
+    so the shape doesn't reroll every frame."""
+
+    coord: AxialCoord
+    radii: tuple[float, ...]
+    remaining: float = 0.0
 
 
 # Screen pixels/second for keyboard panning (divided by zoom so it always
@@ -139,6 +195,29 @@ ATTACK_BG_COLOR = (40, 10, 10, 235)
 ATTACK_BORDER_COLOR = (220, 60, 60)
 ATTACK_TEXT_COLOR = arcade.color.WHITE
 
+SURRENDER_BG_COLOR = (40, 30, 5, 235)
+SURRENDER_BORDER_COLOR = (230, 170, 40)
+SURRENDER_TEXT_COLOR = arcade.color.WHITE
+
+# Turn timer (see TimerConfig.seconds/turn_timer_remaining/_draw_turn_
+# timer) -- a clock face whose hand sweeps clockwise from 12 o'clock
+# (straight up) back around to 12 as time runs out, with a matching pie
+# wedge marking how much has been swept. Normal color until
+# TURN_TIMER_WARNING_SECONDS are left, then a warning color, then an
+# urgent one right at the very end, so the display itself (not just the
+# hand position) makes it obvious time is about to run out. Centered
+# below the HUD instructions line (not on top of it -- see _draw_hud)
+# so it never overlaps that text.
+TURN_TIMER_NORMAL_COLOR = arcade.color.WHITE
+TURN_TIMER_WARNING_COLOR = (230, 170, 40)
+TURN_TIMER_URGENT_COLOR = (220, 60, 60)
+TURN_TIMER_WARNING_SECONDS = 10.0
+TURN_TIMER_URGENT_SECONDS = 5.0
+TURN_TIMER_FACE_COLOR = (255, 255, 255, 40)
+TURN_TIMER_SWEEP_COLOR_ALPHA = 130
+TURN_TIMER_RADIUS = 17.0
+TURN_TIMER_CENTER_Y_OFFSET = 48.0
+
 # Black (not either PLAYER_COLORS entry) marks a hex where both sides lost a
 # ship this turn -- see _sunk_crossbar_color.
 MUTUAL_SUNK_CROSSBAR_COLOR = (20, 20, 20)
@@ -146,6 +225,27 @@ MUTUAL_SUNK_CROSSBAR_COLOR = (20, 20, 20)
 # _dismiss_turn_report. 0.2 fades a mark out over 5 turns (full visibility
 # the turn it's created, then 80%/60%/40%/20% before it's gone).
 SUNK_MARK_FADE_PER_TURN = 0.2
+
+# How long a sinking's explosion burst (see Explosion/_spawn_explosion) stays
+# on screen, fading out over the back half of that -- real seconds, not
+# turns, since (unlike SunkMark) this is about catching the eye the moment
+# it happens, not marking the hex for later review.
+EXPLOSION_SECONDS = 2.5
+# Jagged polygon vertex count -- enough to read as a ragged burst rather
+# than a smooth blob or an obviously-regular star.
+EXPLOSION_POINTS = 11
+# Per-vertex radius, as a fraction of hex_size, randomized between these two
+# (see _spawn_explosion) for the jaggedness -- capped below a flat-top hex's
+# own apothem (hex_size * sqrt(3)/2 ~= 0.866) so every vertex lands inside
+# the hex's own lines, never poking out over a neighboring hex.
+EXPLOSION_MIN_RADIUS_FRACTION = 0.35
+EXPLOSION_MAX_RADIUS_FRACTION = 0.8
+EXPLOSION_OUTER_COLOR = (255, 110, 20)
+EXPLOSION_INNER_COLOR = (255, 220, 60)
+# The inner (brighter) jagged layer is drawn at this fraction of the outer
+# layer's own radii, same per-vertex shape, smaller -- a plain two-layer
+# "fireball" look without needing a second random polygon.
+EXPLOSION_INNER_SCALE = 0.55
 
 TOAST_SECONDS = 4.0
 TOAST_BG_COLOR = (20, 20, 20, 220)
@@ -185,6 +285,63 @@ TURN_REPORT_GLYPH_HEX_SIZE = 34.0
 TURN_REPORT_GLYPH_SPACING = 66.0
 TURN_REPORT_SUNK_X_COLOR = (230, 40, 40)
 GAME_OVER_TEXT_COLOR = arcade.color.WHITE
+GAME_OVER_PROMPT_COLOR = (200, 200, 200)
+
+# Help overlay (see help_open/_toggle_help/_draw_help_overlay) -- toggled by
+# H, or started open via --show-help (see main.py). Dims the whole frame
+# (already fully drawn by the time this runs -- see on_draw) rather than
+# skipping the draw underneath, which is what gives the "fade the board"
+# look the user asked for with no change to the normal drawing path at all.
+HELP_FADE_COLOR = (0, 0, 0, 180)
+HELP_PANEL_BG_COLOR = (18, 18, 18, 250)
+HELP_PANEL_BORDER_COLOR = (200, 170, 60)
+HELP_PANEL_WIDTH = 640.0
+HELP_PANEL_HEIGHT = 520.0
+HELP_PANEL_PADDING = 24.0
+HELP_TITLE_COLOR = arcade.color.WHITE
+HELP_TEXT_COLOR = (220, 220, 220)
+HELP_FOOTER_COLOR = (150, 150, 150)
+HELP_PAGE_COUNT = 2
+# Units page (page 1) table geometry -- one row per ShipKind, a glyph plus
+# name on the left and four stat columns (Cost/HP/Attack/ASW) to its right.
+HELP_UNITS_ICON_COL_WIDTH = 50.0
+HELP_UNITS_NAME_COL_WIDTH = 160.0
+HELP_UNITS_STAT_COL_WIDTH = 90.0
+HELP_UNITS_ROW_HEIGHT = 46.0
+HELP_UNITS_HEADER_HEIGHT = 26.0
+HELP_UNITS_GLYPH_HEX_SIZE = 16.0
+HELP_UNITS_GLYPH_COLOR = (200, 200, 200)
+# Cost, HP, Attack (= ShipStats.damage), ASW -- exactly the stats the user
+# asked this page to show, in this order.
+HELP_UNITS_COLUMNS = ("Cost", "HP", "Attack", "ASW")
+
+# Help overlay, page 0 -- plain reference text describing every control
+# actually wired up elsewhere in this file (on_key_press/on_mouse_press/
+# _start_battle/etc.); kept here as one block so it's easy to proofread
+# against those against a change to the real bindings.
+HELP_CONTROLS_TEXT = (
+    "MOVING & CAMERA\n"
+    "  Drag your own ship, release to move it\n"
+    "  Right-click drag, WASD, or arrow keys: pan\n"
+    "  Mouse wheel, +/-, or 0: zoom in / out / reset\n"
+    "  F11: toggle fullscreen\n"
+    "\n"
+    "TURNS & COMBAT\n"
+    "  Enter: end your move phase, or continue a battle round\n"
+    "  Escape: retreat from a battle, cancel a drag, or close a panel\n"
+    "  Move a ship onto an enemy ship to attack it\n"
+    "  T: surface/submerge a hovered submarine (before it moves this turn)\n"
+    "\n"
+    "PORTS & WINNING\n"
+    "  Click a port you control to see its production queue\n"
+    "  Capture an enemy port by moving a ship onto it\n"
+    "  Win by sinking the enemy's whole fleet, or by holding every port\n"
+    "  on the map for one full turn running\n"
+    "\n"
+    "OTHER\n"
+    "  Q, or the flag icon by the scoreboard: surrender\n"
+    "  H: toggle this help screen"
+)
 
 
 class GameView(arcade.View):
@@ -195,7 +352,9 @@ class GameView(arcade.View):
         *,
         replay_path: str | None = None,
         enemy_belief_path: str | None = None,
+        log_enemy_beliefs: bool = False,
         seed: int | None = None,
+        show_help: bool = False,
     ) -> None:
         super().__init__()
         self.game_state = game_state
@@ -235,34 +394,65 @@ class GameView(arcade.View):
         self.ai_policy = NaivePolicy(enemy_belief_path=enemy_belief_path)
         self._ai_turn_iter: Iterator[None] | None = None
         self._ai_pace_timer: float = 0.0
-        # Post-game replay logging (see tla.replay) -- None unless
-        # --replay was passed, in which case every half-turn boundary and
-        # the game's end get appended to it (see _end_movement_phase and
-        # on_draw).
-        self.replay_writer: ReplayWriter | None = None
-        if replay_path is not None:
-            self.replay_writer = ReplayWriter(replay_path)
-            # Saved *relative to replay_path's own directory*, not as
-            # given on the command line -- replay_gui.py resolves it the
-            # same way at read time (against wherever the .jsonl actually
-            # is then, not the original cwd), so the pair keeps resolving
-            # correctly even if both files are later moved/archived
-            # together. Saving the raw --belief string instead would
-            # double up the directory when both flags share a common
-            # parent (e.g. --replay logs/g.jsonl --belief logs/g.h5 ->
-            # naively resolving "logs/g.h5" against "logs/" gives
-            # "logs/logs/g.h5"). See ReplayWriter.write_initial's own
-            # docstring.
-            saved_belief_path = None
-            if enemy_belief_path is not None:
-                saved_belief_path = os.path.relpath(enemy_belief_path, start=Path(replay_path).parent)
-            self.replay_writer.write_initial(game_state, seed=seed, belief_path=saved_belief_path)
+        # Whether to include each AI-controlled side's full EnemyModel
+        # belief (see EnemyModel.belief_snapshot) in the replay log's
+        # "enemy_beliefs" field -- off by default, like --belief, since a
+        # kind pool's belief field scales with board size and how long
+        # it's gone unsighted, unlike the small, fixed-size "posture"/
+        # "task_forces" diagnostics logged unconditionally below. See
+        # main.py's --log-enemy-beliefs flag.
+        self.log_enemy_beliefs = log_enemy_beliefs
+        # Post-game replay logging (see tla.replay) -- every half-turn
+        # boundary and the game's end get appended to it (see
+        # _end_movement_phase and on_draw) *whether or not* --replay was
+        # passed: ReplayWriter always keeps those records in memory, only
+        # also writing them to replay_path on disk if one was given. The
+        # in-memory records are what the in-game "Review game?" prompt
+        # (see _open_review) replays from, so that always works even for
+        # a game started with no --replay flag at all.
+        self.replay_writer = ReplayWriter(replay_path)
+        # Saved *relative to replay_path's own directory*, not as given on
+        # the command line -- replay_gui.py resolves it the same way at
+        # read time (against wherever the .jsonl actually is then, not the
+        # original cwd), so the pair keeps resolving correctly even if both
+        # files are later moved/archived together. Saving the raw --belief
+        # string instead would double up the directory when both flags
+        # share a common parent (e.g. --replay logs/g.jsonl --belief
+        # logs/g.h5 -> naively resolving "logs/g.h5" against "logs/" gives
+        # "logs/logs/g.h5"). See ReplayWriter.write_initial's own
+        # docstring. None outright if there's no replay_path to resolve
+        # against in the first place.
+        saved_belief_path = None
+        if replay_path is not None and enemy_belief_path is not None:
+            saved_belief_path = os.path.relpath(enemy_belief_path, start=Path(replay_path).parent)
+        self.replay_writer.write_initial(game_state, seed=seed, belief_path=saved_belief_path)
         # An in-progress drag: the ship being moved, the exact route drawn
         # so far (starting with its current hex), and a background "how far
         # could I go" hint computed once at drag-start.
         self.drag_ship: Ship | None = None
         self.drag_path: list[AxialCoord] = []
         self.range_preview: dict[AxialCoord, int] = {}
+        # Cumulative ships lost, whole game, both players -- see
+        # _record_turn_sunk_hexes (incremented there, alongside the
+        # existing per-hex sunk-mark bookkeeping, since that already runs
+        # exactly once per half-turn while battle_log is still populated).
+        self._ships_lost: dict[PlayerId, int] = {PLAYER_A: 0, PLAYER_B: 0}
+        # Scoreboard panel's own (left, bottom) screen position -- None
+        # until first drawn (see _scoreboard_geometry, which picks a
+        # default top-right position then, since self.window isn't
+        # available yet here in __init__). User-draggable (see
+        # on_mouse_press/_drag/_release) so it can be moved off whatever
+        # part of the map it's obscuring.
+        self._scoreboard_pos: tuple[float, float] | None = None
+        self._dragging_scoreboard: bool = False
+        self._scoreboard_drag_offset: tuple[float, float] = (0.0, 0.0)
+        # Turn timer's own (left, bottom) screen position -- same pattern
+        # as _scoreboard_pos just above (None until first drawn, see
+        # _turn_timer_geometry; user-draggable, see on_mouse_press/_drag/
+        # _release) so it too can be moved off whatever it's obscuring.
+        self._turn_timer_pos: tuple[float, float] | None = None
+        self._dragging_turn_timer: bool = False
+        self._turn_timer_drag_offset: tuple[float, float] = (0.0, 0.0)
         self.active_battle: ActiveBattle | None = None
         # True the instant contact is made with a previously-hidden
         # submerged submarine, before the first round of that battle has
@@ -280,12 +470,51 @@ class GameView(arcade.View):
         # dismissed -- see _end_movement_phase. The actual phase transition
         # (production + turn_stats reset) is deferred until dismissal.
         self.pending_turn_report: bool = False
+        # True while the "Surrender?" confirmation prompt (see
+        # on_key_press/_confirm_surrender) is up, blocking everything else
+        # the same way the other pending_* overlays do -- opened by
+        # pressing Q on the current (human) mover's own turn. Only Y
+        # confirms (current_player concedes, see _confirm_surrender);
+        # any other key or a click cancels (no state change) -- same
+        # "any key dismisses" convention as every other pending_*
+        # overlay, so this can't be mistaken for a frozen game by anyone
+        # who presses something other than exactly N/Escape to back out.
+        self.pending_surrender: bool = False
+        # Whether the help overlay (see on_key_press/_draw_help_overlay)
+        # is showing -- toggled by H, or starts True if --show-help was
+        # passed (see main.py). Unlike the pending_* modals above, H
+        # always wins (checked first in on_key_press/on_draw) rather than
+        # only when nothing else is pending -- it's pure reference
+        # material with no game-state interaction, so there's no reason
+        # not to let it interrupt (and cleanly resume back to) anything
+        # else. help_page (0 = controls, 1 = units) persists across
+        # closing and reopening.
+        self.help_open = show_help
+        self.help_page = 0
+        # Seconds left in the current human mover's own thinking-time
+        # limit (see TimerConfig.seconds) -- None whenever no limit
+        # applies right now: the timer is off entirely (seconds <= 0),
+        # or it's an AI-controlled seat's turn instead. Set fresh at the
+        # start of every human movement phase (see _maybe_start_ai_turn,
+        # despite its name the one place every half-turn transition
+        # funnels through) and counted down in on_update (see
+        # _turn_timer_paused for when that counting actually holds off).
+        self.turn_timer_remaining: float | None = None
+        # The full `TimerConfig.seconds` this phase started with --
+        # alongside `turn_timer_remaining` so _draw_turn_timer can work
+        # out what fraction of the clock face's sweep to draw. None
+        # exactly when turn_timer_remaining is None.
+        self.turn_timer_total: float | None = None
         # Enemy ship ids each player has ever had in fog-of-war vision --
         # used to fire a one-time "<ship> spotted!" toast the moment a new
         # one is first seen. Keyed by viewer, since fog of war (and so
         # what's "new") can differ per player. See _update_spotted_ships.
         self._known_enemy_ship_ids: dict[PlayerId, set[int]] = {}
         self._toasts: list[Toast] = []
+        # Brief jagged bursts on a hex a ship just sank at -- see
+        # Explosion/_spawn_explosion/_update_explosions/_draw_explosions.
+        # Pauses _advance_ai_turn for as long as any is still playing.
+        self._explosions: list[Explosion] = []
         # Ship ids already toasted as "under attack" during the current
         # half-turn's AI draining (see _advance_ai_turn) -- so a multi-round
         # battle only announces itself once, not every round. Reset in
@@ -370,16 +599,41 @@ class GameView(arcade.View):
         self._game_over_text = arcade.Text(
             "", 0, 0, GAME_OVER_TEXT_COLOR, 36, anchor_x="center", bold=True
         )
+        self._game_over_prompt_text = arcade.Text(
+            "Review game?  [R] Review   [Esc] Close", 0, 0, GAME_OVER_PROMPT_COLOR, 16, anchor_x="center"
+        )
         self._port_panel_title_text = arcade.Text("", 0, 0, arcade.color.WHITE, 13)
         self._port_panel_caption_text = arcade.Text(
             "", 0, 0, arcade.color.WHITE, 12, anchor_x="center"
         )
+        self._scoreboard_title_text = arcade.Text("Scoreboard", 0, 0, arcade.color.WHITE, 12, bold=True)
+        # Two-column layout: a row-label column ("Ships"/"Lost"/"HP") plus
+        # one value column per player -- see _draw_scoreboard. Labels and
+        # column headers are static text (set once here); only position
+        # and the value cells' own text change per frame.
+        self._scoreboard_column_texts = [
+            arcade.Text(label, 0, 0, PLAYER_COLORS[owner], 12, bold=True, anchor_x="center")
+            for owner, label in ((PLAYER_A, "Player A"), (PLAYER_B, "Player B"))
+        ]
+        self._scoreboard_row_label_texts = [
+            arcade.Text(label, 0, 0, arcade.color.LIGHT_GRAY, 12) for label in ("Ships", "Lost", "HP")
+        ]
+        self._scoreboard_value_texts = [
+            [
+                arcade.Text("", 0, 0, PLAYER_COLORS[owner], 12, anchor_x="center")
+                for owner in (PLAYER_A, PLAYER_B)
+            ]
+            for _ in range(3)
+        ]
         self._sub_contact_text = arcade.Text(
             "", 0, 0, SUB_CONTACT_TEXT_COLOR, 16, anchor_x="center"
         )
         self._attack_pause_texts = [
             arcade.Text("", 0, 0, ATTACK_TEXT_COLOR, 16) for _ in range(MESSAGE_MAX_SEGMENTS + 1)
         ]
+        self._surrender_text = arcade.Text(
+            "", 0, 0, SURRENDER_TEXT_COLOR, 16, anchor_x="center"
+        )
         # Reused for up to this many simultaneously-visible toasts (spotted,
         # under-attack, or port captured/retaken); any beyond that just
         # don't get a slot until an older one expires. One inner list of
@@ -401,6 +655,24 @@ class GameView(arcade.View):
         self._turn_report_footer_text = arcade.Text(
             "(press any key to continue)", 0, 0, (190, 190, 190), 12, anchor_x="center"
         )
+        self._help_title_text = arcade.Text(
+            "", 0, 0, HELP_TITLE_COLOR, 20, anchor_x="center", bold=True
+        )
+        self._help_footer_text = arcade.Text(
+            "H or Esc: close    <-/-> : switch page", 0, 0, HELP_FOOTER_COLOR, 12, anchor_x="center"
+        )
+        self._help_body_text = arcade.Text(
+            "", 0, 0, HELP_TEXT_COLOR, 13, multiline=True, width=int(HELP_PANEL_WIDTH - 2 * HELP_PANEL_PADDING)
+        )
+        self._help_units_header_texts = [
+            arcade.Text(label, 0, 0, HELP_TITLE_COLOR, 13, anchor_x="center", bold=True)
+            for label in HELP_UNITS_COLUMNS
+        ]
+        self._help_units_name_texts = [arcade.Text("", 0, 0, HELP_TEXT_COLOR, 13) for _ in ShipKind]
+        self._help_units_stat_texts = [
+            [arcade.Text("", 0, 0, HELP_TEXT_COLOR, 13, anchor_x="center") for _ in HELP_UNITS_COLUMNS]
+            for _ in ShipKind
+        ]
 
     def on_show_view(self) -> None:
         self.window.background_color = arcade.color.BLACK
@@ -409,15 +681,30 @@ class GameView(arcade.View):
     def _maybe_start_ai_turn(self) -> None:
         """If it's now an AI-controlled seat's movement phase, start
         draining its movement turn (see `_advance_ai_turn`, called from
-        `on_update`). No-op if the current player is human-controlled or
-        the game's already over. Production needs no AI decision at all --
-        every port, either side, automatically builds from the same fixed
-        `ProductionConfig.build_order` (see `tla.production`)."""
+        `on_update`). If instead it's a human-controlled seat's movement
+        phase starting, plays the `your_turn` chime and starts a fresh
+        thinking-time limit if `TimerConfig.seconds` sets one (see
+        `turn_timer_remaining`/`on_update`) -- this is the one place
+        every half-turn transition (initial, MOVE_A -> MOVE_B, and
+        post-production MOVE_A) funnels through, see `on_show_view`/
+        `_end_movement_phase`/`_dismiss_turn_report`. No-op (no chime,
+        no AI turn, no timer) if the game's already over. Production
+        needs no AI decision at all -- every port, either side,
+        automatically builds from the same fixed `ProductionConfig.
+        build_order` (see `tla.production`)."""
         gs = self.game_state
         if gs.winner is not None:
+            self.turn_timer_remaining = None
+            self.turn_timer_total = None
             return
         if gs.config.player_kinds.get(gs.current_player) != "ai":
+            play_sound("your_turn", gs.config.sound)
+            seconds = gs.config.timer.seconds
+            self.turn_timer_remaining = seconds if seconds > 0 else None
+            self.turn_timer_total = seconds if seconds > 0 else None
             return
+        self.turn_timer_remaining = None
+        self.turn_timer_total = None
         self._ai_turn_iter = self.ai_policy.plan_movement(gs, gs.current_player)
         self._ai_pace_timer = 0.0
         # gs.battle_log was just cleared for this half-turn (see
@@ -444,12 +731,17 @@ class GameView(arcade.View):
 
         If that step sank a ship, draining pauses there and shows the same
         blocking sunk-ship overlay a human's own battles use (see
-        `on_key_press`/`on_mouse_press`) -- otherwise a ship lost while it
-        wasn't your move (an AI attack, or a scout it sent ahead) would
-        just flash by unnoticed during a paced turn you're only half
-        watching. Paused for as long as `sunk_message` is set; resumes
-        automatically once the human dismisses it, since this is called
-        again every `on_update` tick regardless.
+        `on_key_press`/`on_mouse_press`), plus a brief explosion burst on
+        the hex it happened at (see `_spawn_explosion`) -- otherwise a
+        ship lost while it wasn't your move (an AI attack, or a scout it
+        sent ahead) would just flash by unnoticed during a paced turn
+        you're only half watching, and could still be hard to spot on the
+        board even once noticed. Paused for as long as `sunk_message` is
+        set *or* any explosion is still playing (so the pause lasts the
+        explosion's full `EXPLOSION_SECONDS` even if the human dismisses
+        the overlay right away); resumes automatically once both have
+        cleared, since this is called again every `on_update` tick
+        regardless.
 
         Failing that, if this step is the first attack against one of the
         *watching human's own* ships, draining pauses and highlights that
@@ -458,7 +750,12 @@ class GameView(arcade.View):
         half watching, it's otherwise easy to miss which of your ships
         just came under fire until the outcome (or a sinking) is already
         old news."""
-        if self.sunk_message is not None or self.pending_attack_hex is not None:
+        if (
+            self.sunk_message is not None
+            or self.pending_attack_hex is not None
+            or self._explosions
+            or self.help_open
+        ):
             return
         self._ai_pace_timer += delta_time
         pacing = self.game_state.config.ai.turn_pacing_seconds
@@ -474,11 +771,17 @@ class GameView(arcade.View):
                 return
             entries = self.game_state.battle_log[self._battle_log_watermark :]
             self._battle_log_watermark = len(self.game_state.battle_log)
+            if entries:
+                play_sound("attack", self.game_state.config.sound)
             self._toast_new_attacks(entries)
             self._toast_port_captures(before_ports)
             sunk = [(sid, owner, kind) for sid, (owner, kind) in before.items() if sid not in self.game_state.ships]
             if sunk:
                 self.sunk_message = self._sunk_message_for(sunk)
+                play_sound("sink", self.game_state.config.sound)
+                for entry in entries:
+                    if entry.attacker_sunk or entry.defender_sunk:
+                        self._spawn_explosion(entry.battle_hex)
                 return
             attack = self._first_attack_on_display_player(entries)
             if attack is not None:
@@ -617,6 +920,20 @@ class GameView(arcade.View):
         }
         return {player: snapshot for player, snapshot in snapshots.items() if snapshot is not None}
 
+    def _enemy_belief_snapshot(self) -> dict[PlayerId, dict]:
+        """Both players' current `EnemyModel` belief (see
+        `EnemyModel.belief_snapshot`), for `ReplayWriter.write_half_turn`/
+        `write_final`'s optional `enemy_beliefs` param -- same
+        omit-if-absent filtering `_posture_snapshot` already uses, plus
+        the `self.log_enemy_beliefs` opt-in gate itself (empty, same as
+        omitted, unless --log-enemy-beliefs was passed)."""
+        if not self.log_enemy_beliefs:
+            return {}
+        snapshots = {
+            player: self.ai_policy.enemy_belief_snapshot_for(player) for player in (PLAYER_A, PLAYER_B)
+        }
+        return {player: snapshot for player, snapshot in snapshots.items() if snapshot is not None}
+
     def _end_movement_phase(self) -> None:
         """End the current player's movement phase -- the shared path for
         both the human's Enter key and an AI's turn finishing. If this is
@@ -627,19 +944,30 @@ class GameView(arcade.View):
         dismissed, so the report still has the turn's real numbers to
         read. Ending the first mover's (MOVE_A) phase has nothing to
         report yet and proceeds immediately, as before."""
-        if self.replay_writer is not None:
-            # Recorded here, before either branch below runs, so phase/
-            # current_player/turn_stats still reflect the half-turn that
-            # just finished -- the MOVE_B branch doesn't mutate game_state
-            # itself (it only defers to _dismiss_turn_report), so this is
-            # correct and sufficient for both branches.
-            self.replay_writer.write_half_turn(
-                self.game_state,
-                phase=self.game_state.phase,
-                player=self.game_state.current_player,
-                task_forces=self.ai_policy.task_forces_for(PLAYER_A) + self.ai_policy.task_forces_for(PLAYER_B),
-                posture=self._posture_snapshot(),
-            )
+        mover = self.game_state.current_player
+        if self.game_state.config.player_kinds.get(mover) != "ai":
+            # A human mover's attacks never run through NaivePolicy.
+            # plan_movement, so nothing would otherwise call this on their
+            # behalf -- see reconcile_defender_belief's own docstring for
+            # the real bug (game89) this closes. An AI mover already gets
+            # this below, as the last step of its own plan_movement call;
+            # calling it again here for an AI mover would double-process
+            # its own battle_log entries.
+            self.ai_policy.reconcile_defender_belief(self.game_state, mover)
+        # Recorded here, before either branch below runs, so phase/
+        # current_player/turn_stats still reflect the half-turn that just
+        # finished -- the MOVE_B branch doesn't mutate game_state itself
+        # (it only defers to _dismiss_turn_report), so this is correct
+        # and sufficient for both branches. Always runs, --replay or not
+        # -- see self.replay_writer's own init comment.
+        self.replay_writer.write_half_turn(
+            self.game_state,
+            phase=self.game_state.phase,
+            player=self.game_state.current_player,
+            task_forces=self.ai_policy.task_forces_for(PLAYER_A) + self.ai_policy.task_forces_for(PLAYER_B),
+            posture=self._posture_snapshot(),
+            enemy_beliefs=self._enemy_belief_snapshot(),
+        )
         # Same "before battle_log is cleared" reasoning as the replay write
         # above -- see _record_turn_sunk_hexes.
         self._record_turn_sunk_hexes()
@@ -657,13 +985,22 @@ class GameView(arcade.View):
         owner. Called once per half-turn, so a full turn's worth (both
         movement phases) accumulates before `_dismiss_turn_report` merges
         it into `_sunk_marks` for display -- see that method and
-        `_draw_sunk_crossbars`."""
+        `_draw_sunk_crossbars`.
+
+        Also tallies `_ships_lost` (whole-game cumulative, for the
+        scoreboard -- see _draw_scoreboard): each sunk flag is its own
+        ship, so (unlike `_current_turn_sunk`'s per-hex `owners` set,
+        which only needs to know *which* sides lost something there for
+        coloring) attacker and defender sinking in the same round are
+        counted separately, not deduplicated."""
         for entry in self.game_state.battle_log:
             owners: set[PlayerId] = set()
             if entry.attacker_sunk:
                 owners.add(entry.attacker_owner)
+                self._ships_lost[entry.attacker_owner] += 1
             if entry.defender_sunk:
                 owners.add(entry.defender_owner)
+                self._ships_lost[entry.defender_owner] += 1
             if not owners:
                 continue
             self._current_turn_sunk.setdefault(entry.battle_hex, set()).update(owners)
@@ -719,7 +1056,47 @@ class GameView(arcade.View):
         self.camera.zoom = max(self.camera.zoom, min(cover_zoom, MAX_ZOOM))
 
     def on_key_press(self, symbol: int, modifiers: int) -> None:
+        if self.help_open:
+            # H always wins, even over itself -- so H reliably closes
+            # what H opened, same as Escape. Page-switching reuses the
+            # pan keys (Left/Right/A/D) and Tab -- panning has nothing to
+            # do while this overlay covers the whole window, so there's
+            # no conflict to worry about.
+            if symbol in (arcade.key.H, arcade.key.ESCAPE):
+                self.help_open = False
+            elif symbol in (arcade.key.RIGHT, arcade.key.D, arcade.key.TAB):
+                self.help_page = (self.help_page + 1) % HELP_PAGE_COUNT
+            elif symbol in (arcade.key.LEFT, arcade.key.A):
+                self.help_page = (self.help_page - 1) % HELP_PAGE_COUNT
+            return
+        if symbol == arcade.key.H:
+            # Deliberately checked before every pending_*/winner/battle
+            # guard below -- help is pure reference material with no
+            # game-state interaction, so there's no reason it shouldn't
+            # interrupt (and, since nothing here mutates anything,
+            # cleanly resume back into) whatever else is going on.
+            self.help_open = True
+            return
         if self.game_state.winner is not None:
+            if symbol == arcade.key.R:
+                self._open_review()
+            return
+        if self.pending_surrender:
+            # Confirming is deliberately narrow -- only Y does it, since
+            # surrender is final (sets game_state.winner outright) and
+            # Enter in particular is muscle-memory for ending a turn, not
+            # something that should ever double as "yes, I surrender".
+            # Canceling is the opposite: ANY other key works, same "any
+            # key dismisses" convention every other pending_* overlay
+            # uses -- otherwise a player who presses something other than
+            # exactly N/Escape (reasonably expecting that to back out, as
+            # it would everywhere else in this game) is stuck looking at
+            # a dialog with no apparent way out, not actually a frozen
+            # game but indistinguishable from one.
+            if symbol == arcade.key.Y:
+                self._confirm_surrender()
+            else:
+                self.pending_surrender = False
             return
         if self.sunk_message is not None:
             # Checked BEFORE the _ai_turn_iter guard below: a sink during
@@ -776,6 +1153,8 @@ class GameView(arcade.View):
             self._end_movement_phase()
         elif symbol == arcade.key.T:
             self._toggle_hovered_submarine()
+        elif symbol == arcade.key.Q:
+            self._maybe_open_surrender_confirm()
 
     def on_key_release(self, symbol: int, modifiers: int) -> None:
         self._held_pan_keys.discard(symbol)
@@ -796,8 +1175,94 @@ class GameView(arcade.View):
         if self.drag_ship is ship:
             self._abort_drag()
 
+    def _maybe_open_surrender_confirm(self) -> None:
+        """Opens the "Surrender?" confirmation -- from the Q key or a
+        click on the scoreboard's white-flag icon (see on_key_press/
+        on_mouse_press, its two callers). Owns every real precondition
+        itself, rather than trusting each call site's own surrounding
+        guards, since the flag-icon click reaches this well before
+        on_mouse_press's usual winner/pending_*/ai_turn_iter checks:
+        a no-op if the game's already over, anything else is currently
+        pending (a modal, an active battle, or the AI's own paced turn
+        playing out), or -- the real point -- the current mover's seat
+        isn't human-controlled (there's no seat to surrender on the
+        other player's behalf, and no sense asking during their own
+        turn)."""
+        gs = self.game_state
+        if (
+            gs.winner is not None
+            or self.sunk_message is not None
+            or self.pending_attack_hex is not None
+            or self._ai_turn_iter is not None
+            or self.pending_turn_report
+            or self.pending_sub_contact
+            or self.active_battle is not None
+        ):
+            return
+        if gs.config.player_kinds.get(gs.current_player) != "human":
+            return
+        self.pending_surrender = True
+
+    def _confirm_surrender(self) -> None:
+        """The current mover concedes outright -- same final, instant
+        effect as an elimination win (see `GameState.winner`'s own
+        docstring: once set, it's never un-set), just player-initiated
+        instead of rules-triggered. The opponent is declared the winner
+        regardless of the board's actual state."""
+        self.pending_surrender = False
+        surrendering = self.game_state.current_player
+        self.game_state.winner = PLAYER_B if surrendering == PLAYER_A else PLAYER_A
+
     def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> None:
+        if self.help_open:
+            # A click anywhere closes it, same "click dismisses" feel as
+            # every other overlay -- nothing underneath should be
+            # reachable while the whole window is dimmed, so this must be
+            # the very first check, same reasoning as the H-key check at
+            # the top of on_key_press.
+            self.help_open = False
+            return
+        # Checked before the scoreboard-drag guard just below -- the flag
+        # icon sits inside the scoreboard's own bounds, and must win over
+        # starting a panel-drag there. _maybe_open_surrender_confirm owns
+        # every real precondition (whose turn, whether that's safe right
+        # now), so this can run unconditionally regardless of game-over/
+        # pending-whatever state -- same reasoning as the scoreboard-drag
+        # guard below, just for a click specifically on the flag.
+        if button == arcade.MOUSE_BUTTON_LEFT and self._point_in_scoreboard_flag(x, y):
+            self._maybe_open_surrender_confirm()
+            return
+        # Checked before every other guard below (even game-over) -- a UI
+        # panel's own position is orthogonal to whatever else is going
+        # on, and the user should always be able to drag it clear of
+        # whatever it's obscuring, win screen included.
+        if button == arcade.MOUSE_BUTTON_LEFT and self._point_in_scoreboard(x, y):
+            self._dragging_scoreboard = True
+            left, bottom, _width, _height = self._scoreboard_geometry()
+            self._scoreboard_drag_offset = (x - left, y - bottom)
+            return
+        # Same reasoning as the scoreboard-drag guard just above -- only
+        # while the timer is actually showing (self.turn_timer_remaining
+        # is not None), since there's nothing visible to grab otherwise.
+        if (
+            button == arcade.MOUSE_BUTTON_LEFT
+            and self.turn_timer_remaining is not None
+            and self._point_in_turn_timer(x, y)
+        ):
+            self._dragging_turn_timer = True
+            left, bottom, _width, _height = self._turn_timer_geometry()
+            self._turn_timer_drag_offset = (x - left, y - bottom)
+            return
         if self.game_state.winner is not None:
+            return
+        if self.pending_surrender:
+            # A click only ever cancels (same reasoning as on_key_press --
+            # confirming takes an explicit Y, nothing a click can send),
+            # never confirms -- but it must do *that* much, or a player
+            # who clicks the board instead of pressing N/Escape, same
+            # reasonable instinct every other overlay in this game
+            # rewards, finds nothing responds and the game looks frozen.
+            self.pending_surrender = False
             return
         if self.sunk_message is not None:
             # See the matching comment in on_key_press for why this must
@@ -996,6 +1461,7 @@ class GameView(arcade.View):
         self._resolve_battle_round()
 
     def _resolve_battle_round(self) -> None:
+        play_sound("attack", self.game_state.config.sound)
         battle = self.active_battle
         round_result = resolve_round(battle.attacker, battle.defender, self.game_state)
         battle.rounds.append(round_result)
@@ -1006,6 +1472,9 @@ class GameView(arcade.View):
         battle = self.active_battle
         attacker, defender = battle.attacker, battle.defender
         self.sunk_message = self._sunk_message(attacker, defender)
+        if self.sunk_message is not None:
+            play_sound("sink", self.game_state.config.sound)
+            self._spawn_explosion(defender.position)  # battle_hex -- see resolve_round
         if defender.is_sunk and self._hovered_ship is defender:
             self._hovered_ship = None
         if attacker.is_sunk and self._hovered_ship is attacker:
@@ -1034,11 +1503,25 @@ class GameView(arcade.View):
 
     def on_mouse_release(self, x: int, y: int, button: int, modifiers: int) -> None:
         if button == arcade.MOUSE_BUTTON_LEFT:
+            if self._dragging_scoreboard:
+                self._dragging_scoreboard = False
+                return
+            if self._dragging_turn_timer:
+                self._dragging_turn_timer = False
+                return
             self._commit_drag()
         if button == arcade.MOUSE_BUTTON_RIGHT:
             self._dragging = False
 
     def on_mouse_drag(self, x: int, y: int, dx: int, dy: int, buttons: int, modifiers: int) -> None:
+        if self._dragging_scoreboard:
+            ox, oy = self._scoreboard_drag_offset
+            self._scoreboard_pos = (x - ox, y - oy)
+            return
+        if self._dragging_turn_timer:
+            ox, oy = self._turn_timer_drag_offset
+            self._turn_timer_pos = (x - ox, y - oy)
+            return
         if self._dragging:
             cx, cy = self.camera.position
             zoom = self.camera.zoom
@@ -1140,6 +1623,27 @@ class GameView(arcade.View):
             toast.remaining -= delta_time
         self._toasts = [t for t in self._toasts if t.remaining > 0]
 
+    def _spawn_explosion(self, coord: AxialCoord) -> None:
+        """Starts a new, fresh `Explosion` at `coord` -- called once per
+        sunk-ship hex alongside the "sink" sound (see `_conclude_battle`/
+        `_advance_ai_turn`, its only two callers, same as `play_sound`).
+        `radii` is rolled fresh each time so repeated sinkings on nearby
+        hexes don't look identical."""
+        radii = tuple(
+            random.uniform(EXPLOSION_MIN_RADIUS_FRACTION, EXPLOSION_MAX_RADIUS_FRACTION)
+            for _ in range(EXPLOSION_POINTS)
+        )
+        self._explosions.append(Explosion(coord=coord, radii=radii, remaining=EXPLOSION_SECONDS))
+
+    def _update_explosions(self, delta_time: float) -> None:
+        """Age every current explosion and drop any that have finished --
+        same pattern as `_update_toasts`, called every frame regardless of
+        the AI's own slower pacing so the 2-3 second lifetime is real time,
+        not AI-turn-pacing time."""
+        for explosion in self._explosions:
+            explosion.remaining -= delta_time
+        self._explosions = [e for e in self._explosions if e.remaining > 0]
+
     def _update_spotted_ships(self) -> None:
         """Fire a one-time, non-blocking "<ship> spotted!" toast the
         moment an enemy ship is first seen in the display player's fog of
@@ -1162,7 +1666,53 @@ class GameView(arcade.View):
             segments = [(self._ship_label(ship), self._ship_color(ship.owner)), (" spotted!", MESSAGE_TEXT_COLOR)]
             self._toasts.append(Toast(segments=segments, remaining=TOAST_SECONDS))
 
+    def _turn_timer_paused(self) -> bool:
+        """Whether `turn_timer_remaining` should hold off counting down
+        right now -- true while any blocking modal overlay is up (a
+        battle decision, the after-action report, a sub-contact/attack
+        pause, the surrender confirm, help), since none of those are the
+        player actually having a free, timed decision to make; counting
+        through one would silently eat into their next move's own
+        thinking time. Mirrors the same conditions `on_key_press`'s own
+        early-return chain gates ordinary input on. Deliberately does
+        NOT pause for an ordinary in-progress ship drag, an open port
+        panel, or camera panning/zooming -- those ARE the player's own
+        thinking time, not a pause from it."""
+        return (
+            self.help_open
+            or self.pending_surrender
+            or self.sunk_message is not None
+            or self.pending_attack_hex is not None
+            or self.pending_turn_report
+            or self.pending_sub_contact
+            or self.active_battle is not None
+        )
+
+    def _update_turn_timer(self, delta_time: float) -> None:
+        """Counts `turn_timer_remaining` down in real time once per frame
+        (independent of the AI's own slower pacing, same as
+        `_update_toasts`/`_update_explosions`) -- a no-op whenever it's
+        `None` (no limit set, or it's an AI-controlled seat's turn -- see
+        `_maybe_start_ai_turn`) or `_turn_timer_paused` says now isn't a
+        fair moment to be spending it. Once it reaches zero, ends the
+        current mover's movement phase exactly as if Enter had been
+        pressed (see `on_key_press`'s own ENTER branch) -- ready or not,
+        it's the next player's turn; any ship mid-drag is aborted, not
+        committed, same as a manual Enter would do to it."""
+        if self.turn_timer_remaining is None or self._turn_timer_paused():
+            return
+        self.turn_timer_remaining -= delta_time
+        if self.turn_timer_remaining > 0:
+            return
+        self.turn_timer_remaining = None
+        self.turn_timer_total = None
+        self._abort_drag()
+        self._close_port_panel()
+        self._end_movement_phase()
+
     def on_mouse_scroll(self, x: int, y: int, scroll_x: int, scroll_y: int) -> None:
+        if self.help_open:
+            return
         if scroll_y > 0:
             self._zoom_toward_screen_point(x, y, ZOOM_STEP)
         elif scroll_y < 0:
@@ -1188,7 +1738,9 @@ class GameView(arcade.View):
         if self._ai_turn_iter is not None:
             self._advance_ai_turn(delta_time)
         self._update_toasts(delta_time)
+        self._update_explosions(delta_time)
         self._update_spotted_ships()
+        self._update_turn_timer(delta_time)
         if not self._held_pan_keys:
             return
         move_x = sum(dx for key, (dx, _) in _PAN_KEYS.items() if key in self._held_pan_keys)
@@ -1230,30 +1782,39 @@ class GameView(arcade.View):
             ]
         self._draw_sunk_crossbars()
         draw_ships(ships_to_draw, self.hex_size, current_player=gs.current_player)
+        self._draw_explosions()
         if self.pending_attack_hex is not None:
             draw_hex_highlight(self.pending_attack_hex, self.hex_size, ATTACK_HIGHLIGHT_COLOR)
 
         self.ui_camera.use()
+        self._draw_scoreboard()
         if self.game_state.winner is not None:
-            if self.replay_writer is not None:
-                # A win can occur mid-movement-phase (e.g. an elimination
-                # via battle), and the game-over overlay gate below means
-                # the player may never get to trigger _end_movement_phase
-                # again -- checking here instead, every frame, reliably
-                # fires exactly once (write_final no-ops once finalized).
-                self.replay_writer.write_final(
-                    self.game_state,
-                    task_forces=self.ai_policy.task_forces_for(PLAYER_A) + self.ai_policy.task_forces_for(PLAYER_B),
-                    posture=self._posture_snapshot(),
-                )
+            # A win can occur mid-movement-phase (e.g. an elimination via
+            # battle), and the game-over overlay gate below means the
+            # player may never get to trigger _end_movement_phase again --
+            # checking here instead, every frame, reliably fires exactly
+            # once (write_final no-ops once finalized). Always runs,
+            # --replay or not -- see self.replay_writer's own init
+            # comment; this is also what makes the "final" record (final
+            # ship positions/winner) available to _open_review below.
+            self.replay_writer.write_final(
+                self.game_state,
+                task_forces=self.ai_policy.task_forces_for(PLAYER_A) + self.ai_policy.task_forces_for(PLAYER_B),
+                posture=self._posture_snapshot(),
+                enemy_beliefs=self._enemy_belief_snapshot(),
+            )
             self.ai_policy.close_enemy_belief_store()  # no-op unless --belief was passed; idempotent
             self._draw_game_over_overlay()
+            if self.help_open:
+                self._draw_help_overlay()
             return
         self._draw_hud()
         if self.selected_port is not None:
             self._draw_port_panel()
         if self.sunk_message is not None:
             self._draw_sunk_overlay()
+        elif self.pending_surrender:
+            self._draw_surrender_confirm_overlay()
         elif self.pending_attack_hex is not None:
             self._draw_attack_pause_overlay()
         elif self.pending_turn_report:
@@ -1267,6 +1828,8 @@ class GameView(arcade.View):
         elif self._hovered_port is not None:
             self._draw_port_tooltip(self._hovered_port)
         self._draw_toasts()
+        if self.help_open:
+            self._draw_help_overlay()
 
     def _draw_drag_path_line(self) -> None:
         if len(self.drag_path) < 2:
@@ -1298,6 +1861,23 @@ class GameView(arcade.View):
             return MUTUAL_SUNK_CROSSBAR_COLOR
         return PLAYER_COLORS[next(iter(owners))]
 
+    def _draw_explosions(self) -> None:
+        """Every current `Explosion` (see `_spawn_explosion`/
+        `_update_explosions`) as a two-layer jagged burst -- a larger
+        orange outer polygon plus a smaller, brighter yellow inner one,
+        both using the explosion's own `radii` (see `draw_explosion`).
+        Alpha scales with `remaining` so it fades out over its last
+        moments rather than vanishing abruptly. Drawn *after* `draw_ships`
+        in `on_draw` so the burst is never hidden under the ship that just
+        sank (or whatever moved in after)."""
+        for explosion in self._explosions:
+            alpha = round(255 * min(1.0, explosion.remaining / EXPLOSION_SECONDS))
+            draw_explosion(
+                explosion.coord, self.hex_size, explosion.radii, (*EXPLOSION_OUTER_COLOR, alpha)
+            )
+            inner_radii = tuple(r * EXPLOSION_INNER_SCALE for r in explosion.radii)
+            draw_explosion(explosion.coord, self.hex_size, inner_radii, (*EXPLOSION_INNER_COLOR, alpha))
+
     def _draw_hud(self) -> None:
         gs = self.game_state
         player_label = "Player A" if gs.current_player == PLAYER_A else "Player B"
@@ -1311,6 +1891,127 @@ class GameView(arcade.View):
             text_obj.text = line
             text_obj.y = self.window.height - 22 - i * 20
             text_obj.draw()
+        self._draw_turn_timer()
+
+    def _initial_turn_timer_pos(self) -> tuple[float, float]:
+        """(left, bottom) the stopwatch starts at, the very first time
+        `_turn_timer_geometry` needs a default: whichever screen corner
+        -- other than top-right, the scoreboard's own corner (see
+        `_scoreboard_geometry`) -- sits farthest from every port on the
+        map, so it opens clear of both the scoreboard and wherever the
+        actual fighting is likely to happen. "Farthest" means the
+        corner whose closest port is still farther away than any other
+        corner's closest port -- maximizing the minimum, not the
+        average, so a corner near just one lone port is never picked
+        over one that's merely a bit farther from a cluster of several.
+        Ports are projected through the current camera (see
+        `axial_to_pixel`/`self.camera.project`) rather than compared in
+        raw hex coordinates, since screen corners are what's being
+        chosen between. Falls back to centered under the HUD line (the
+        old fixed default) if the board somehow has no ports to measure
+        against."""
+        board = self.game_state.board
+        port_coords = [coord for coord, tile in board.tiles.items() if tile.is_port]
+        if not port_coords:
+            return (
+                self.window.width / 2 - TURN_TIMER_RADIUS,
+                self.window.height - TURN_TIMER_CENTER_Y_OFFSET - TURN_TIMER_RADIUS,
+            )
+        port_screen_points = [
+            self.camera.project(axial_to_pixel(coord, self.hex_size)) for coord in port_coords
+        ]
+        inset = SCOREBOARD_MARGIN + TURN_TIMER_RADIUS
+        candidate_centers = {
+            "top_left": (inset, self.window.height - inset),
+            "bottom_left": (inset, inset),
+            "bottom_right": (self.window.width - inset, inset),
+        }
+        best = max(
+            candidate_centers.values(),
+            key=lambda center: min(math.dist(center, p) for p in port_screen_points),
+        )
+        return best[0] - TURN_TIMER_RADIUS, best[1] - TURN_TIMER_RADIUS
+
+    def _turn_timer_geometry(self) -> tuple[float, float, float, float]:
+        """(left, bottom, width, height) of the turn timer's own square
+        bounding box in screen space -- same pattern as
+        `_scoreboard_geometry`. `_turn_timer_pos` (the draggable left/
+        bottom corner) is picked here, lazily, the first time this runs
+        (see `_initial_turn_timer_pos` for where that default comes
+        from). Clamped to stay fully on-screen every call, not just once
+        -- a resize after being dragged near an edge must not leave it
+        stranded off-window."""
+        diameter = TURN_TIMER_RADIUS * 2
+        if self._turn_timer_pos is None:
+            self._turn_timer_pos = self._initial_turn_timer_pos()
+        left, bottom = self._turn_timer_pos
+        left = min(max(left, 0.0), max(self.window.width - diameter, 0.0))
+        bottom = min(max(bottom, 0.0), max(self.window.height - diameter, 0.0))
+        self._turn_timer_pos = (left, bottom)
+        return left, bottom, diameter, diameter
+
+    def _point_in_turn_timer(self, screen_x: float, screen_y: float) -> bool:
+        left, bottom, width, height = self._turn_timer_geometry()
+        return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
+
+    def _draw_turn_timer(self) -> None:
+        """The current human mover's own thinking-time countdown (see
+        `turn_timer_remaining`/`turn_timer_total`) -- a no-op entirely if
+        no limit is running right now (the timer's off, or it's an AI
+        seat's turn -- see `_maybe_start_ai_turn`). Still drawn (showing
+        whatever fraction was left at the moment it froze) while
+        `_turn_timer_paused` holds the countdown off, so the display
+        never silently disappears out from under the player mid-battle
+        or mid-dialog -- only actually ticking down implies otherwise.
+
+        Drawn as an analog stopwatch rather than a digital readout: a
+        hand that starts pointing at 12 (straight up) and sweeps
+        clockwise, together with a pie wedge marking what's already been
+        swept, so time running out reads as "the hand gets back around
+        to 12" rather than a number hitting zero. Centered (by default)
+        below the HUD instructions line (see _draw_hud) so it never
+        overlaps that text -- draggable like the scoreboard (see
+        `_turn_timer_geometry`/`on_mouse_press`) if it ever ends up over
+        something else instead. Color escalates from plain white through
+        a warning amber to an urgent red as time actually runs low
+        (`TURN_TIMER_WARNING_SECONDS`/`TURN_TIMER_URGENT_SECONDS`), so
+        the sweep is hard to miss right when it matters most."""
+        if self.turn_timer_remaining is None or not self.turn_timer_total:
+            return
+        remaining = max(0.0, self.turn_timer_remaining)
+        if remaining <= TURN_TIMER_URGENT_SECONDS:
+            color = TURN_TIMER_URGENT_COLOR
+        elif remaining <= TURN_TIMER_WARNING_SECONDS:
+            color = TURN_TIMER_WARNING_COLOR
+        else:
+            color = TURN_TIMER_NORMAL_COLOR
+        swept_fraction = 1.0 - remaining / self.turn_timer_total
+        left, bottom, diameter, _diameter = self._turn_timer_geometry()
+        center_x = left + diameter / 2
+        center_y = bottom + diameter / 2
+        r, g, b = color[0], color[1], color[2]
+        if swept_fraction > 0:
+            arcade.draw_arc_filled(
+                center_x,
+                center_y,
+                diameter,
+                diameter,
+                (r, g, b, TURN_TIMER_SWEEP_COLOR_ALPHA),
+                90 - swept_fraction * 360,
+                90,
+            )
+        arcade.draw_circle_outline(
+            center_x, center_y, TURN_TIMER_RADIUS, TURN_TIMER_FACE_COLOR, border_width=2
+        )
+        hand_angle = math.radians(90 - swept_fraction * 360)
+        arcade.draw_line(
+            center_x,
+            center_y,
+            center_x + TURN_TIMER_RADIUS * math.cos(hand_angle),
+            center_y + TURN_TIMER_RADIUS * math.sin(hand_angle),
+            color,
+            2,
+        )
 
     def _port_panel_geometry(self) -> tuple[float, float, float, float]:
         """(left, bottom, width, height) of the port panel in screen space.
@@ -1377,6 +2078,134 @@ class GameView(arcade.View):
         self._port_panel_caption_text.y = cy - half + 5
         self._port_panel_caption_text.draw()
 
+    def _scoreboard_geometry(self) -> tuple[float, float, float, float]:
+        """(left, bottom, width, height) of the scoreboard panel in
+        screen space. `_scoreboard_pos` (the draggable left/bottom
+        corner) is picked here, lazily, the first time this runs --
+        `self.window` isn't available yet in `__init__`, and a default
+        top-right position (mirroring `tla.rendering.replay_view`'s own
+        fixed combat-tally placement) needs it. Clamped to stay fully
+        on-screen every call, not just once -- a resize after the panel
+        was dragged near an edge must not leave it stranded off-window."""
+        width = SCOREBOARD_WIDTH
+        height = (
+            SCOREBOARD_HEADER_HEIGHT
+            + SCOREBOARD_FLAG_ROW_HEIGHT
+            + SCOREBOARD_PADDING
+            + SCOREBOARD_LINE_HEIGHT * SCOREBOARD_ROWS
+        )
+        if self._scoreboard_pos is None:
+            self._scoreboard_pos = (
+                self.window.width - width - SCOREBOARD_MARGIN,
+                self.window.height - height - SCOREBOARD_MARGIN,
+            )
+        left, bottom = self._scoreboard_pos
+        left = min(max(left, 0.0), max(self.window.width - width, 0.0))
+        bottom = min(max(bottom, 0.0), max(self.window.height - height, 0.0))
+        self._scoreboard_pos = (left, bottom)
+        return left, bottom, width, height
+
+    def _point_in_scoreboard(self, screen_x: float, screen_y: float) -> bool:
+        left, bottom, width, height = self._scoreboard_geometry()
+        return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
+
+    def _scoreboard_flag_rect(self) -> tuple[float, float, float, float]:
+        """(left, bottom, width, height) of the clickable white-flag
+        ("surrender") icon's own box, in screen space -- see
+        `_draw_scoreboard_flag`/`on_mouse_press`. Sits in the dedicated
+        row just below the header strip (`SCOREBOARD_FLAG_ROW_HEIGHT`),
+        left-aligned under roughly the "Sc" of the "Scoreboard" title
+        directly above it -- the user's own requested placement."""
+        left, bottom, _width, height = self._scoreboard_geometry()
+        top = bottom + height
+        row_top = top - SCOREBOARD_HEADER_HEIGHT
+        row_bottom = row_top - SCOREBOARD_FLAG_ROW_HEIGHT
+        icon_left = left + SCOREBOARD_PADDING + 6
+        icon_bottom = row_bottom + (SCOREBOARD_FLAG_ROW_HEIGHT - SCOREBOARD_FLAG_SIZE) / 2
+        return icon_left, icon_bottom, SCOREBOARD_FLAG_SIZE, SCOREBOARD_FLAG_SIZE
+
+    def _point_in_scoreboard_flag(self, screen_x: float, screen_y: float) -> bool:
+        left, bottom, width, height = self._scoreboard_flag_rect()
+        return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
+
+    def _draw_scoreboard(self) -> None:
+        """Ship count / lost / total HP, both players, full ground truth
+        -- see SCOREBOARD_BG_COLOR's own comment for why neither of
+        those is actually fog-of-war-hidden information in this game.
+        Two columns (one per player) with a stat per row, a row-label
+        column of its own on the left. Draggable: anywhere in the panel
+        (see on_mouse_press) can be dragged to move it off whatever part
+        of the map it's obscuring."""
+        gs = self.game_state
+        left, bottom, width, height = self._scoreboard_geometry()
+        top = bottom + height
+        value_col_width = (width - SCOREBOARD_LABEL_COL_WIDTH) / 2
+        col_centers = (
+            left + SCOREBOARD_LABEL_COL_WIDTH + value_col_width * 0.5,
+            left + SCOREBOARD_LABEL_COL_WIDTH + value_col_width * 1.5,
+        )
+
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, SCOREBOARD_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - SCOREBOARD_HEADER_HEIGHT, width, SCOREBOARD_HEADER_HEIGHT, SCOREBOARD_HEADER_BG_COLOR)
+
+        self._scoreboard_title_text.x = left + SCOREBOARD_PADDING
+        self._scoreboard_title_text.y = top - SCOREBOARD_HEADER_HEIGHT / 2 - 5
+        self._scoreboard_title_text.draw()
+        self._draw_scoreboard_flag()
+
+        # Row 0, below the header strip and the flag row: the two
+        # players' own column headers.
+        header_row_top = top - SCOREBOARD_HEADER_HEIGHT - SCOREBOARD_FLAG_ROW_HEIGHT
+        for col_text, cx in zip(self._scoreboard_column_texts, col_centers):
+            col_text.x = cx
+            col_text.y = header_row_top - SCOREBOARD_LINE_HEIGHT + 5
+            col_text.draw()
+        arcade.draw_line(
+            left, header_row_top - SCOREBOARD_LINE_HEIGHT, left + width, header_row_top - SCOREBOARD_LINE_HEIGHT,
+            arcade.color.DARK_GRAY, 1,
+        )
+
+        stats = [
+            [len(gs.ships_for(owner)) for owner in (PLAYER_A, PLAYER_B)],
+            [self._ships_lost[owner] for owner in (PLAYER_A, PLAYER_B)],
+            [sum(s.current_hp for s in gs.ships_for(owner)) for owner in (PLAYER_A, PLAYER_B)],
+        ]
+        for row, (row_label_text, row_values) in enumerate(zip(self._scoreboard_row_label_texts, stats)):
+            row_y = header_row_top - SCOREBOARD_LINE_HEIGHT * (row + 2) + 5
+            row_label_text.x = left + SCOREBOARD_PADDING
+            row_label_text.y = row_y
+            row_label_text.draw()
+            for value_text, value, cx in zip(self._scoreboard_value_texts[row], row_values, col_centers):
+                value_text.text = str(value)
+                value_text.x = cx
+                value_text.y = row_y
+                value_text.draw()
+
+    def _draw_scoreboard_flag(self) -> None:
+        """A small white-flag icon, clickable (see `_point_in_scoreboard_
+        flag`/`on_mouse_press`) to bring up the same "Surrender?"
+        confirmation the Q key does (`_maybe_open_surrender_confirm`
+        owns every actual precondition -- whose turn it is, whether
+        that's safe right now -- so this is purely the visual/hit-test
+        half). A plain gray pole plus a white triangular flag, with a
+        faint highlight box behind it while the mouse is hovering, so
+        it reads as a button rather than decoration."""
+        left, bottom, size, _size = self._scoreboard_flag_rect()
+        mouse_x, mouse_y = self._mouse_screen_pos
+        if left <= mouse_x <= left + size and bottom <= mouse_y <= bottom + size:
+            arcade.draw_lbwh_rectangle_filled(
+                left - 3, bottom - 3, size + 6, size + 6, SCOREBOARD_FLAG_HOVER_BG_COLOR
+            )
+        pole_x = left + 2
+        arcade.draw_line(pole_x, bottom, pole_x, bottom + size, SCOREBOARD_FLAG_POLE_COLOR, 2)
+        flag_points = [
+            (pole_x, bottom + size),
+            (left + size, bottom + size - 3),
+            (pole_x, bottom + size - 7),
+        ]
+        arcade.draw_polygon_filled(flag_points, SCOREBOARD_FLAG_COLOR)
+        arcade.draw_polygon_outline(flag_points, SCOREBOARD_FLAG_POLE_COLOR, 1)
+
     def _draw_game_over_overlay(self) -> None:
         winner_label = "Player A" if self.game_state.winner == PLAYER_A else "Player B"
         arcade.draw_lbwh_rectangle_filled(
@@ -1384,8 +2213,26 @@ class GameView(arcade.View):
         )
         self._game_over_text.text = f"{winner_label} wins!"
         self._game_over_text.x = self.window.width / 2
-        self._game_over_text.y = self.window.height / 2
+        self._game_over_text.y = self.window.height / 2 + 20
         self._game_over_text.draw()
+        # "Review game?" prompt -- see on_key_press/_open_review. Always
+        # offered, regardless of --replay: self.replay_writer keeps the
+        # whole game's records in memory either way.
+        self._game_over_prompt_text.x = self.window.width / 2
+        self._game_over_prompt_text.y = self.window.height / 2 - 20
+        self._game_over_prompt_text.draw()
+
+    def _open_review(self) -> None:
+        """Answers "yes" to the game-over "Review game?" prompt (see
+        on_key_press/_draw_game_over_overlay): switches this same window
+        to a read-only `ReplayView` of the game that just ended, starting
+        at the very first turn (`start_at_beginning=True`) with every
+        ship visible -- a replay is always ground truth, fog of war never
+        applies to it -- and full VCR-style step/play controls, same as
+        `replay_gui.py`. Built from `self.replay_writer.records`, which
+        exist whether or not --replay was passed (see that attribute's
+        own init comment), so this never touches disk and always works."""
+        self.window.show_view(ReplayView(self.replay_writer.records, start_at_beginning=True))
 
     def _draw_battle_banner(self, battle: ActiveBattle) -> None:
         attacker, defender = battle.attacker, battle.defender
@@ -1488,6 +2335,101 @@ class GameView(arcade.View):
         self._draw_text_line(
             segments, self._attack_pause_texts, self.window.width / 2, top - height / 2 - 6, center=True
         )
+
+    def _draw_surrender_confirm_overlay(self) -> None:
+        mover_label = "Player A" if self.game_state.current_player == PLAYER_A else "Player B"
+        display_text = f"{mover_label}, surrender?   [Y] Yes   (anything else cancels)"
+        width = min(self.window.width - 40, max(420, len(display_text) * 9 + 40))
+        height = 60
+        left = (self.window.width - width) / 2
+        top = self.window.height - 40
+
+        arcade.draw_lbwh_rectangle_filled(left, top - height, width, height, SURRENDER_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, SURRENDER_BORDER_COLOR)
+
+        self._surrender_text.text = display_text
+        self._surrender_text.x = self.window.width / 2
+        self._surrender_text.y = top - height / 2 - 6
+        self._surrender_text.draw()
+
+    def _draw_help_overlay(self) -> None:
+        """The help overlay (see on_key_press's `help_open` handling) --
+        a full-window fade over whatever's already drawn (the normal
+        frame, game-over screen included, is always fully rendered
+        first; this just dims it, which is what gives the "fade the
+        board" look with no change to anything drawn before it), then a
+        centered panel showing whichever of the two pages `help_page`
+        selects (`_draw_help_controls_page`/`_draw_help_units_page`)."""
+        arcade.draw_lbwh_rectangle_filled(0, 0, self.window.width, self.window.height, HELP_FADE_COLOR)
+
+        width, height = HELP_PANEL_WIDTH, HELP_PANEL_HEIGHT
+        left = (self.window.width - width) / 2
+        top = (self.window.height + height) / 2
+        bottom = top - height
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, HELP_PANEL_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, HELP_PANEL_BORDER_COLOR)
+
+        page_title = "How to Play" if self.help_page == 0 else "Units"
+        self._help_title_text.text = f"{page_title}   ({self.help_page + 1}/{HELP_PAGE_COUNT})"
+        self._help_title_text.x = self.window.width / 2
+        self._help_title_text.y = top - HELP_PANEL_PADDING - 10
+        self._help_title_text.draw()
+        self._help_footer_text.x = self.window.width / 2
+        self._help_footer_text.y = bottom + HELP_PANEL_PADDING - 6
+        self._help_footer_text.draw()
+
+        content_top = top - HELP_PANEL_PADDING - 40
+        if self.help_page == 0:
+            self._draw_help_controls_page(left, content_top)
+        else:
+            self._draw_help_units_page(left, width, content_top)
+
+    def _draw_help_controls_page(self, left: float, content_top: float) -> None:
+        self._help_body_text.text = HELP_CONTROLS_TEXT
+        self._help_body_text.x = left + HELP_PANEL_PADDING
+        self._help_body_text.y = content_top
+        self._help_body_text.draw()
+
+    def _draw_help_units_page(self, left: float, panel_width: float, content_top: float) -> None:
+        """One row per `ShipKind` -- glyph, name, then `HELP_UNITS_
+        COLUMNS` read straight off the game's own current `ShipStats`
+        (not a hardcoded copy), so this always matches whatever `--config`
+        actually set, including a dev config that overrides them."""
+        stats = self.game_state.config.ship_stats.stats
+        table_left = left + HELP_PANEL_PADDING
+        col_x = [table_left + HELP_UNITS_ICON_COL_WIDTH + HELP_UNITS_NAME_COL_WIDTH]
+        for _ in HELP_UNITS_COLUMNS:
+            col_x.append(col_x[-1] + HELP_UNITS_STAT_COL_WIDTH)
+
+        header_y = content_top - HELP_UNITS_HEADER_HEIGHT / 2 + 4
+        for header_text, x0, x1 in zip(self._help_units_header_texts, col_x, col_x[1:]):
+            header_text.x = (x0 + x1) / 2
+            header_text.y = header_y
+            header_text.draw()
+        line_y = content_top - HELP_UNITS_HEADER_HEIGHT
+        arcade.draw_line(table_left, line_y, table_left + panel_width - 2 * HELP_PANEL_PADDING, line_y, arcade.color.DARK_GRAY, 1)
+
+        for row, kind in enumerate(ShipKind):
+            row_top = line_y - HELP_UNITS_ROW_HEIGHT * row
+            row_mid = row_top - HELP_UNITS_ROW_HEIGHT / 2
+            draw_ship_glyph(
+                (table_left + HELP_UNITS_ICON_COL_WIDTH / 2, row_mid),
+                HELP_UNITS_GLYPH_HEX_SIZE,
+                kind,
+                HELP_UNITS_GLYPH_COLOR,
+            )
+            name_text = self._help_units_name_texts[row]
+            name_text.text = kind.value.replace("_", " ").title()
+            name_text.x = table_left + HELP_UNITS_ICON_COL_WIDTH
+            name_text.y = row_mid - 4
+            name_text.draw()
+            ship_stats = stats[kind]
+            values = (ship_stats.cost, ship_stats.hp, ship_stats.damage, ship_stats.asw)
+            for stat_text, value, x0, x1 in zip(self._help_units_stat_texts[row], values, col_x, col_x[1:]):
+                stat_text.text = str(value)
+                stat_text.x = (x0 + x1) / 2
+                stat_text.y = row_mid - 4
+                stat_text.draw()
 
     def _draw_toasts(self) -> None:
         """Stacked, non-blocking notifications (spotted-ship or

@@ -186,6 +186,31 @@ def draw_sunk_crossbar(
     arcade.draw_line(cx - r, cy + r, cx + r, cy - r, color, 3)
 
 
+def draw_explosion(
+    coord: AxialCoord,
+    hex_size: float,
+    radii: tuple[float, ...],
+    color: tuple[int, int, int, int],
+) -> None:
+    """A jagged burst over `coord` -- one vertex per entry in `radii`
+    (each a fraction of `hex_size`, evenly spaced in angle around the hex
+    center), e.g. a ship sinking there just now (tla.rendering.game_view,
+    which generates `radii` once per burst so repeated calls for the same
+    explosion -- the two layers it draws, and every frame it fades over --
+    all share the same jagged shape). Draws in raw world space -- an
+    active camera handles panning/viewport."""
+    cx, cy = axial_to_pixel(coord, hex_size)
+    n = len(radii)
+    points = [
+        (
+            cx + hex_size * r * math.cos(2 * math.pi * i / n),
+            cy + hex_size * r * math.sin(2 * math.pi * i / n),
+        )
+        for i, r in enumerate(radii)
+    ]
+    arcade.draw_polygon_filled(points, color)
+
+
 def draw_contour(segments: list[Segment]) -> None:
     """Draw precomputed coastline segments (see tla.elevation.marching_squares_segments).
 

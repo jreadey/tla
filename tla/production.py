@@ -63,44 +63,61 @@ def run_production(game_state: GameState, player: PlayerId) -> None:
     points toward the next kind, and advances to the next position in the
     sequence, wrapping back to the start once it runs off the end.
 
-    A port occupied by an enemy ship, or by a friendly ship already at full
-    HP, earns nothing this turn -- same as every occupied port always has.
-    The one exception: a port occupied by a *damaged* friendly ship still
-    earns `points_per_turn` (added to whatever's already banked there --
-    a ship arriving mid-build can eat into progress already saved toward
-    the port's next ship) and spends from that pooled total on repairing
-    it, 1 point per HP, before anything else; any leftover after a full
-    heal stays banked for next time. This can span multiple turns for a
-    badly damaged ship -- each turn this port is processed, whatever's
-    available goes to repair first, same as today, continuing where it
-    left off via the ship's own current_hp -- no separate progress state
-    needed. Never spawns a ship onto an occupied hex regardless of any of
-    this, same as always."""
+    A port occupied by an enemy ship earns nothing this turn -- same as
+    always. One occupied by a *friendly* ship, damaged or not, still
+    banks `points_per_turn` same as an empty port -- occupied only ever
+    blocks the actual *spawn* (there's nowhere to place a new hull), not
+    the earning, so whatever banks while it's occupied is immediately
+    available the instant it's free again. A *damaged* friendly occupant
+    additionally spends from that same pooled total on repairing itself,
+    1 point per HP, before anything else; any leftover after a full heal
+    stays banked for next time, same as a build's own leftover would.
+    This can span multiple turns for a badly damaged ship -- each turn
+    this port is processed, whatever's available goes to repair first,
+    continuing where it left off via the ship's own current_hp -- no
+    separate progress state needed. Never spawns a ship onto an occupied
+    hex regardless of any of this, same as always.
+
+    `ProductionConfig.max_ships` (0 = no cap) additionally withholds the
+    actual spawn once `player`'s own living ship count is at or over it
+    -- points still bank and nothing in build_order's own position is
+    lost, see that field's own docstring. Checked fresh against the
+    *current* count on every port in this same call (not snapshotted
+    once at the top), so a port processed earlier in this very turn that
+    just spawned a ship correctly counts toward a later port's own
+    check."""
     player_state = game_state.players[player]
     progress = player_state.port_production
     stats = game_state.config.ship_stats.stats
     points_per_turn = game_state.config.production.points_per_turn
     build_order = game_state.config.production.build_order
+    max_ships = game_state.config.production.max_ships
     if not build_order:
         return
 
     for port in game_state.board.controlled_ports_for(player):
         occupant = game_state.ship_at(port)
-        if occupant is not None:
-            if occupant.owner == player:
-                missing = stats[occupant.kind].hp - occupant.current_hp
-                if missing > 0:
-                    state = progress.setdefault(port, PortProduction())
-                    state.points += points_per_turn
-                    repaired = min(missing, state.points)
-                    occupant.current_hp += repaired
-                    state.points -= repaired
-            continue
+        if occupant is not None and occupant.owner != player:
+            continue  # enemy occupation -- earns nothing, same as always
 
         state = progress.setdefault(port, PortProduction())
         state.points += points_per_turn
+
+        if occupant is not None:
+            # A friendly ship is sitting here -- nowhere to spawn this
+            # turn regardless, but repair it first if it's damaged;
+            # points already banked (or just earned) fund that before
+            # anything else.
+            missing = stats[occupant.kind].hp - occupant.current_hp
+            if missing > 0:
+                repaired = min(missing, state.points)
+                occupant.current_hp += repaired
+                state.points -= repaired
+            continue
+
         kind = build_order[state.next_index % len(build_order)]
-        if state.points >= stats[kind].cost:
+        at_cap = max_ships > 0 and len(game_state.ships_for(player)) >= max_ships
+        if state.points >= stats[kind].cost and not at_cap:
             state.points -= stats[kind].cost
             _spawn_ship(game_state, player, port, kind)
             state.next_index += 1

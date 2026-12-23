@@ -21,7 +21,7 @@ from tla import movement
 from tla.ai.enemy_model import EnemyModel
 from tla.config import AiConfig
 from tla.game_state import GameState
-from tla.hexgrid import AxialCoord, distance, neighbors, round_to_axial
+from tla.hexgrid import AxialCoord, distance, hexes_in_range, neighbors, round_to_axial
 from tla.ship import Ship, ShipKind
 from tla.tile import PLAYER_A, PLAYER_B, PlayerId, TerrainType
 
@@ -109,6 +109,67 @@ class TaskForce:
     # turns_since_progress to catch a losing war of attrition even when no
     # single instant looks clearly outnumbered.
     consecutive_loss_turns: int = 0
+    # A stable anchor near the friendly side of this force's own route to
+    # its current goal -- see choose_base_hex. Set (and only ever
+    # overwritten) by assign_goal, the instant it picks a new goal.target
+    # -- not recomputed every turn, so it stays a fixed point for the
+    # life of the current campaign rather than a moving target. Two
+    # separate uses, both the user's own design: (1) a newly assigned
+    # force's flagship heads here first, before pursuing goal.target for
+    # real (see tla.ai.move_scoring.plan_force_movement_scored) -- room
+    # to actually assemble as a formation instead of departing straight
+    # from a cramped, jammed-up home port; (2) a retreat floor -- rally_
+    # point never falls back past this, even all the way home, once the
+    # force has already established itself this far forward. None until
+    # assign_goal ever successfully finds a goal at all.
+    base_hex: AxialCoord | None = None
+    # Diagnostic-only: this force's most recent Strategy verdict (see
+    # tla.ai.policy._pick_strategy_for_force) plus which path produced it
+    # and whether a threat informed it, read only by tla.replay's opt-in
+    # task-force logging -- never by any real decision logic (nothing
+    # else in this module or move_scoring.py reads these four fields).
+    # Added after a real replay review (game92) hit a wall this exists to
+    # close: a 12-ship force walked into a far larger concentration and
+    # was wiped out, and there was no way afterward to tell whether it
+    # ever even recognized the danger -- its own EnemyModel belief turned
+    # out to be accurate (deterministic production tracking worked
+    # exactly as designed), so the real question was whether that belief
+    # ever actually reached the force's own engagement decision, not
+    # whether the belief itself was wrong.
+    #
+    # last_strategy: the chosen Strategy's own `.value` (plain str, not
+    # the enum itself -- task_force.py is imported *by* policy.py, where
+    # Strategy lives, so importing it back here would cycle).
+    #
+    # last_strategy_gate: which of _pick_strategy_for_force's four return
+    # points produced last_strategy -- "no_target" (no members or no
+    # visible enemies at all, nothing to react to), "outmatched" (nearby
+    # *directly visible* enemies clearly beat this force -- is_outnumbered's
+    # own job to act on, not this function's; no belief check needed, since
+    # a believed concentration can only make an already-clear loss worse,
+    # never safer), "outmatches" (this force clearly beats what's directly
+    # visible nearby -- *and*, now that the game92 gap above is fixed, also
+    # clearly beats the fuller, belief-inclusive picture near each member's
+    # own position, via AiConfig.probable_threat_engagement_enabled/
+    # EnemyModel.expected_strength_near, before this skip is actually
+    # taken), "evaluated" (either the above belief check wasn't clear, or
+    # the visible-only comparison was close enough on its own -- all four
+    # strategies got dry-run via _project_engagement_value, the only path
+    # that also weighs *gained* value, not just threat), or
+    # "already_retreating" (_pick_strategy_for_force wasn't even called
+    # this turn -- see plan_movement's own skip).
+    #
+    # last_visible_threat/last_probable_threat: from the chosen
+    # strategy's own EngagementProjection, meaningful only when gate is
+    # "evaluated" (False/False otherwise) -- whether a directly-sighted
+    # enemy, or (only if no visible_threat, and only when AiConfig.
+    # probable_threat_engagement_enabled) a believed-but-unsighted
+    # concentration, was exposed to any of this force's own members at
+    # their projected position.
+    last_strategy: str | None = None
+    last_strategy_gate: str | None = None
+    last_visible_threat: bool = False
+    last_probable_threat: bool = False
 
 
 def repair_task_forces(game_state: GameState, player: PlayerId, forces: list[TaskForce]) -> None:
@@ -380,6 +441,72 @@ def find_chokepoint(game_state: GameState) -> AxialCoord | None:
     return path[best_index]
 
 
+# choose_base_hex: how much of a force's own route to its current goal
+# counts as "the friendly side" -- the window base_hex is chosen from.
+_BASE_HEX_FRIENDLY_FRACTION = 1 / 3
+# Radius (plain hex distance, not sea-route) used to score how much open
+# water surrounds each candidate in that window -- deliberately a wider
+# area than a single hex's own neighbor count (find_chokepoint's
+# narrowness), since "room for a whole task force to assemble" is a
+# small-area property, not a single point's own degree.
+_BASE_HEX_OPENNESS_RADIUS = 3
+
+
+_BASE_HEX_MIN_SEPARATION = 3
+
+
+def choose_base_hex(
+    path: list[AxialCoord], sea: set[AxialCoord], claimed: frozenset[AxialCoord] = frozenset()
+) -> AxialCoord:
+    """Picks `TaskForce.base_hex` from `path` (the same real sea route
+    `assign_goal` already builds from a force's own centroid to its own
+    goal.target, snapped onto navigable sea at both ends -- see
+    `_nearest_in`) -- deliberately *per-force*, not a single player-wide
+    point: on a larger map with multiple forces pursuing different ports
+    or sectors, a shared anchor would just recreate the exact crowding
+    problem this exists to fix, at a new single hex instead of the home
+    port.
+
+    Restricted to the first `_BASE_HEX_FRIENDLY_FRACTION` of `path` (the
+    friendly side of the route, never deep into contested territory),
+    then picks whichever hex in that window has the most open sea within
+    `_BASE_HEX_OPENNESS_RADIUS` -- the opposite bias from `find_
+    chokepoint`'s own narrowest-point search just above, which this
+    reuses the exact same path-building approach from. Ties (equally
+    open hexes) favor whichever is closer to the force's own end of the
+    path -- room to assemble is the primary criterion, "relatively
+    closer to the friendly side" the tiebreak, both the user's own
+    design. `path` is assumed non-empty (callers only call this with a
+    real `_shortest_sea_path` result).
+
+    `claimed` -- `assign_goal`'s own caller passes every *other* living
+    force's own `base_hex` sharing this one's owner -- excludes any
+    window candidate within `_BASE_HEX_MIN_SEPARATION` of one of them,
+    falling back to the full window only if that leaves nothing at all
+    (a real base somewhere beats none, even packed in tight). Two
+    forces whose own early routes genuinely overlap would otherwise
+    independently converge on the exact same single best-open hex --
+    found via a direct visual review of several generated maps (the
+    user's own base-hex atlas): on a larger map, multiple forces'
+    bases landed on top of each other rather than spread across the
+    territory. This doesn't chase genuinely distinct sea routes when
+    one exists (a harder, separate problem) -- just makes sure that
+    when forces *do* share a corridor, each one actually ends up
+    somewhere else along it instead of all choosing the identical
+    point."""
+    window_end = max(1, math.ceil(len(path) * _BASE_HEX_FRIENDLY_FRACTION))
+    window = path[:window_end]
+
+    def openness(coord: AxialCoord) -> int:
+        return sum(1 for n in hexes_in_range(coord, _BASE_HEX_OPENNESS_RADIUS) if n in sea)
+
+    def far_enough(coord: AxialCoord) -> bool:
+        return all(distance(coord, other) >= _BASE_HEX_MIN_SEPARATION for other in claimed)
+
+    candidates = [c for c in window if far_enough(c)] or window
+    return max(candidates, key=lambda c: (openness(c), -path.index(c), c))
+
+
 def assign_goal(
     force: TaskForce,
     game_state: GameState,
@@ -404,7 +531,20 @@ def assign_goal(
     `BLOCKADE` goal) if every port is already controlled or claimed.
     Leaves `force.goal` as `None` if neither is available (e.g. a
     disconnected map with no chokepoint either) -- the force simply has
-    nothing to do this turn and is tried again next turn."""
+    nothing to do this turn and is tried again next turn.
+
+    Also (re)sets `force.base_hex` (see that field's own docstring) the
+    instant a new `goal.target` is actually found -- the real sea route
+    from this same `centroid` to that target, snapped onto navigable sea
+    at both ends, is exactly what `choose_base_hex` needs, and this is
+    the only place a new target is ever decided. Passes it every other
+    one of `all_forces` sharing this force's own owner (whichever ones
+    already have a `base_hex` of their own) so it can keep this one a
+    real `_BASE_HEX_MIN_SEPARATION` away from them -- see that
+    function's own docstring for why. Left untouched (not reset to
+    `None`) when no goal is found at all, or when the route turns out
+    disconnected -- a stale anchor from a previous goal is still more
+    useful than discarding it outright."""
     members = [game_state.ships[i] for i in force.member_ids if i in game_state.ships]
     if not members:
         return
@@ -429,6 +569,20 @@ def assign_goal(
     else:
         chokepoint = find_chokepoint(game_state)
         force.goal = TaskForceGoal(kind=GoalKind.BLOCKADE, target=chokepoint) if chokepoint is not None else None
+
+    if force.goal is not None:
+        sea = {c for c, t in game_state.board.tiles.items() if t.terrain == TerrainType.SEA}
+        if sea:
+            start = _nearest_in(centroid, sea)
+            end = _nearest_in(force.goal.target, sea)
+            path = _shortest_sea_path(start, end, sea)
+            if path:
+                claimed = frozenset(
+                    f.base_hex
+                    for f in all_forces
+                    if f is not force and f.owner == force.owner and f.base_hex is not None
+                )
+                force.base_hex = choose_base_hex(path, sea, claimed)
 
     force.turns_since_progress = 0
     force.best_progress_distance = None
@@ -648,6 +802,71 @@ def update_task_force_goals(game_state: GameState, player: PlayerId, forces: lis
             assign_goal(force, game_state, forces)
 
 
+_BASE_HEX_ARRIVAL_RADIUS = 2
+
+
+def base_hex_reached(force: TaskForce, game_state: GameState) -> bool:
+    """Whether `force` has arrived at (or near) its own `base_hex` --
+    real sea-route distance (see `sea_distance_field`) from whichever
+    *reachable* living member is currently *farthest*, within
+    `_BASE_HEX_ARRIVAL_RADIUS`. Vacuously `True` when there's no
+    `base_hex` to arrive at, or no living members at all, so a caller
+    never has to special-case either separately. A member `base_hex` is
+    no longer reachable by sea *at all* for (the `_UNREACHABLE_SEA_
+    DISTANCE` sentinel) is excluded from that farthest-of check entirely,
+    not treated as "still arriving" -- nothing productive comes from the
+    rest of the force staying diverted forever waiting on one ship that
+    genuinely cannot get there (stuck behind land, say). If *every*
+    member is unreachable, there's nothing left to wait on at all, so
+    this still returns `True` overall, same as before.
+
+    Deliberately every real member's own route, not the force's
+    centroid -- a straight average of several spread-out members' raw
+    coordinates can round onto a hex nowhere any of them could actually
+    be (land, or a disconnected pocket), reading as "never arriving" (or
+    even "unreachable") forever despite every real ship being perfectly
+    fine. `record_task_force_progress` (below) already avoids this exact
+    trap for its own, nearly identical distance check; found the hard
+    way here too, via a real self-play regression (seed 2, configs/
+    dev_scored.json) this fixes: a force's sea-route distance to its own
+    `base_hex`, from its centroid, hit the unreachable sentinel outright
+    once its membership happened to spread across a wide enough area,
+    freezing it in the staging phase for good -- `_goal_progress_term`
+    reads the same flat, maximal penalty at every candidate hex once
+    that happens, so nothing ever looks better than simply not moving.
+
+    Farthest, not nearest: a real replay review (game94) caught the
+    *other* failure mode a nearest-member check (this function's own
+    original version) has no defense against at all -- a single fast
+    mover (almost always the flagship, round-robin's own first mover)
+    reaching the staging point alone is enough to end staging for the
+    *entire* force, even while most of it hasn't left port yet, since
+    "whichever member is currently closest" is trivially satisfied by
+    that one ship regardless of how far behind everyone else still is.
+    Requiring the farthest *reachable* member instead means staging
+    actually waits for the force to assemble, the entire point of having
+    a staging target in the first place (see `TaskForce.base_hex`'s own
+    docstring) -- while a member stranded somewhere genuinely
+    unreachable still can't hold the rest of the force hostage forever.
+
+    Shared by `record_task_force_progress` (below) and `tla.ai.move_
+    scoring.plan_force_movement_scored`'s own staging-target
+    substitution -- one definition of "arrived," not two that could
+    silently drift apart."""
+    if force.base_hex is None:
+        return True
+    members = [game_state.ships[i] for i in force.member_ids if i in game_state.ships]
+    if not members:
+        return True
+    field = sea_distance_field(game_state, force.base_hex)
+    reachable = [
+        d for d in (sea_route_distance(field, m.position) for m in members) if d < _UNREACHABLE_SEA_DISTANCE
+    ]
+    if not reachable:
+        return True
+    return max(reachable) <= _BASE_HEX_ARRIVAL_RADIUS
+
+
 def record_task_force_progress(game_state: GameState, forces: list[TaskForce]) -> None:
     """Call once, at the end of a player's `plan_movement`, after every one
     of their ships has moved this turn. Tracks each force's best-ever
@@ -660,9 +879,22 @@ def record_task_force_progress(game_state: GameState, forces: list[TaskForce]) -
     turn until `update_task_force_goals`'s stall check fires, instead of
     the force silently pursuing a stuck goal forever. A retreating force
     (`retreating`) is skipped -- moving away from the goal is expected and
-    deliberate during a tactical pull-back, not a failure to progress."""
+    deliberate during a tactical pull-back, not a failure to progress.
+
+    A force still staging toward its own `base_hex` (`not base_hex_
+    reached`) is skipped too, for the identical reason: `plan_force_
+    movement_scored` is deliberately heading somewhere other than
+    `goal.target` for now, so distance to the real goal has no business
+    improving yet, and shouldn't be read as a stall. Found via a real
+    self-play regression this introduced (seed 2 and seed 6, configs/
+    dev_scored.json, previously resolving at turn 68/259, stalled past
+    1500 after base_hex shipped): every force with a `goal`/`base_hex`
+    pointing in different directions read as permanently stalled,
+    `update_task_force_goals` kept reassigning it a *new* goal (and a new
+    base_hex to match) every `task_force_stall_turns`, forever, without
+    ever actually reaching anything."""
     for force in forces:
-        if force.goal is None or force.retreating:
+        if force.goal is None or force.retreating or not base_hex_reached(force, game_state):
             continue
         members = [game_state.ships[i] for i in force.member_ids if i in game_state.ships]
         if not members:
@@ -1124,7 +1356,19 @@ def rally_point(force: TaskForce, game_state: GameState) -> AxialCoord | None:
     `RETREAT` goal override. `None` if the force's owner controls no ports
     at all (a near-defeat edge case) -- callers then just leave the force
     pursuing its real goal, since there's nowhere better to retreat to
-    anyway."""
+    anyway.
+
+    Clamped to `force.base_hex` (see that field's own docstring) when the
+    port would actually retreat *past* it -- i.e. the port is farther
+    from `force.goal.target` (by real sea route) than `base_hex` already
+    is. The user's own design: once a force has established itself out
+    at its own base, a retreat shouldn't fall all the way back home
+    again, it should hold at the base instead. Only applies with both a
+    `base_hex` and a live `goal` set (retreat only ever triggers for a
+    force with an active goal anyway -- see `update_task_force_stance`);
+    otherwise identical to the plain nearest-port behavior above, and
+    `_pullback_waypoint` (which paths toward whatever this returns)
+    inherits the clamp automatically rather than needing its own copy."""
     members = [game_state.ships[i] for i in force.member_ids if i in game_state.ships]
     if not members:
         return None
@@ -1132,7 +1376,12 @@ def rally_point(force: TaskForce, game_state: GameState) -> AxialCoord | None:
     if not controlled:
         return None
     centroid = _centroid([m.position for m in members])
-    return min(controlled, key=lambda p: (distance(centroid, p), p))
+    port = min(controlled, key=lambda p: (distance(centroid, p), p))
+    if force.base_hex is not None and force.goal is not None:
+        field = sea_distance_field(game_state, force.goal.target)
+        if sea_route_distance(field, port) > sea_route_distance(field, force.base_hex):
+            return force.base_hex
+    return port
 
 
 def _pullback_waypoint(force: TaskForce, game_state: GameState, pullback_hexes: int) -> AxialCoord | None:

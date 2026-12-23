@@ -5,13 +5,15 @@ import pytest
 
 from tla.board import Board
 from tla.config import Config, MapConfig, PortConfig
-from tla.hexgrid import AxialCoord, axial_to_offset, axial_to_pixel, distance, neighbors
+from tla.hexgrid import AxialCoord, axial_to_offset, axial_to_pixel, distance, neighbors, offset_to_axial
 from tla.mapgen import (
     _derive_seed,
     _map_is_playable,
+    _multi_source_sea_distance,
     _ports_have_sea_room,
     filter_islet_contours,
     generate_map,
+    has_allied_ports_within_sea_range,
     has_fully_connected_sea,
     has_non_homotopic_sea_paths,
     has_sea_route_coverage,
@@ -303,30 +305,55 @@ def test_port_tiles_are_occupiable_but_other_land_is_not():
 
 
 def _dumbbell_board(*, two_wide: bool) -> Board:
-    """Two small sea "rooms" -- {(0,0),(0,1)} bordering Player A's port at
-    (-1,1) (the one land hex adjacent to *both* of them), and {(2,0),(2,1)}
-    bordering Player B's port at (3,0) (likewise adjacent to both) -- joined
-    either by a single bridge hex (1,0) (a true one-hex chokepoint) or, if
-    `two_wide`, also a second, parallel bridge hex (1,1) so the two rooms
-    stay connected even with either bridge blocked."""
-    coords = {
-        AxialCoord(-1, 1): TerrainType.LAND,
-        AxialCoord(3, 0): TerrainType.LAND,
-        AxialCoord(0, 0): TerrainType.SEA,
-        AxialCoord(0, 1): TerrainType.SEA,
-        AxialCoord(1, 0): TerrainType.SEA,
-        AxialCoord(2, 0): TerrainType.SEA,
-        AxialCoord(2, 1): TerrainType.SEA,
+    """A sea corridor, built from offset coordinates (col, row) -- see
+    `offset_to_axial` -- the same coordinate system `has_wide_enough_sea_
+    passage`'s own 2x2 blocks are anchored in, so this actually exercises
+    real block geometry rather than an arbitrarily-picked axial shape.
+    Columns 0-3, rows 0 and 1, between Player A's port (col -1, row 0)
+    and Player B's (col 4, row 1) -- both chosen to border two of the
+    corridor's own sea hexes, satisfying `_ports_have_sea_room` at
+    `min_port_sea_neighbors=2`. If `two_wide` is False, row 1 at the
+    midpoint (col 2) is missing, pinching the corridor to a single hex
+    wide right there -- `has_fully_connected_sea` still holds either
+    way (it never cared about width), only the passage-width check
+    should differ."""
+    cells = [(col, row) for col in range(4) for row in (0, 1)]
+    if not two_wide:
+        cells.remove((2, 1))
+    coords: dict[AxialCoord, TerrainType] = {
+        offset_to_axial(col, row): TerrainType.SEA for col, row in cells
     }
-    if two_wide:
-        coords[AxialCoord(1, 1)] = TerrainType.SEA
+    port_a = offset_to_axial(-1, 0)
+    port_b = offset_to_axial(4, 1)
     board = _board_with(coords)
-    board.tiles[AxialCoord(-1, 1)] = Tile(
-        coord=AxialCoord(-1, 1), terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A
-    )
-    board.tiles[AxialCoord(3, 0)] = Tile(
-        coord=AxialCoord(3, 0), terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B
-    )
+    board.tiles[port_a] = Tile(coord=port_a, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A)
+    board.tiles[port_b] = Tile(coord=port_b, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B)
+    return board
+
+
+def _braided_two_lane_board() -> Board:
+    """A sea route from Player A's port (col -1, row 1) to Player B's
+    (col 7, row 1) that is always "2 hexes wide" in the sense the old,
+    now-replaced `has_wide_enough_sea_passage` checked -- it survives
+    the removal of any single sea hex -- via two parallel 1-hex-wide
+    lanes (row 0 and row 3, columns 1-5) joined at each end by a short
+    vertical bridge (columns 0 and 6, rows 0-3). But the two lanes are
+    never both present across the same adjacent pair of columns, so no
+    2x2 block of hexes ever fits anywhere along the route -- exactly the
+    "narrow channel that still passes a naive width check" the user
+    raised amending this check over. See the module's own test coverage
+    for the computed proof (old-style single-hex-removal survives; the
+    real 2x2 check correctly still rejects it)."""
+    cells = [(0, row) for row in range(4)] + [(6, row) for row in range(4)]
+    cells += [(col, 0) for col in range(1, 6)] + [(col, 3) for col in range(1, 6)]
+    coords: dict[AxialCoord, TerrainType] = {
+        offset_to_axial(col, row): TerrainType.SEA for col, row in cells
+    }
+    port_a = offset_to_axial(-1, 1)
+    port_b = offset_to_axial(7, 1)
+    board = _board_with(coords)
+    board.tiles[port_a] = Tile(coord=port_a, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A)
+    board.tiles[port_b] = Tile(coord=port_b, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B)
     return board
 
 
@@ -345,12 +372,21 @@ def test_has_fully_connected_sea_false_with_a_disconnected_pond():
     assert has_fully_connected_sea(board) is False
 
 
-def test_has_wide_enough_sea_passage_rejects_a_single_hex_chokepoint():
+def test_has_wide_enough_sea_passage_rejects_a_corridor_pinched_to_one_hex_wide():
     assert has_wide_enough_sea_passage(_dumbbell_board(two_wide=False)) is False
 
 
-def test_has_wide_enough_sea_passage_accepts_a_two_hex_wide_corridor():
+def test_has_wide_enough_sea_passage_accepts_a_corridor_wide_enough_for_a_2x2_block():
     assert has_wide_enough_sea_passage(_dumbbell_board(two_wide=True)) is True
+
+
+def test_has_wide_enough_sea_passage_rejects_a_braided_corridor_too_narrow_for_a_2x2_block():
+    # The real point of the 2x2 rule: a route that survives every single-
+    # hex removal (the old check's whole definition of "wide enough") can
+    # still be too narrow for an actual 2x2 block anywhere along it.
+    board = _braided_two_lane_board()
+
+    assert has_wide_enough_sea_passage(board) is False
 
 
 def test_has_wide_enough_sea_passage_rejects_totally_disconnected_sides():
@@ -482,6 +518,72 @@ def test_ports_have_sea_room_accepts_a_port_with_enough_sea_neighbors():
     )
 
     assert _ports_have_sea_room(board, PortConfig(min_port_sea_neighbors=2)) is True
+
+
+# -- allied ports within sea range (see has_allied_ports_within_sea_range) ---
+
+
+def _wall_board() -> Board:
+    """Two of Player A's own ports, (8, 10) and (12, 10) in offset
+    coordinates -- only 4 hexes apart by plain hex distance -- separated
+    by a 21-hex-tall land wall (col 10, rows 0-20) with no gap, so the
+    only sea route between them is all the way around the wall's top
+    (row 21): a real sea-route distance of 22, computed once via a direct
+    BFS and asserted below so a future change to the wall's own shape
+    can't silently drift this fixture's premise. This is the user's own
+    reported shape (a port "close as the crow flies" but a long way
+    around by the only real sea route), built by hand rather than hoping
+    a generated map happens to reproduce it."""
+    coords: dict[AxialCoord, TerrainType] = {}
+    for col in range(21):
+        for row in range(22):
+            coords[offset_to_axial(col, row)] = TerrainType.SEA
+    for row in range(21):
+        coords[offset_to_axial(10, row)] = TerrainType.LAND
+    port_a1 = offset_to_axial(8, 10)
+    port_a2 = offset_to_axial(12, 10)
+    coords[port_a1] = TerrainType.LAND
+    coords[port_a2] = TerrainType.LAND
+    board = Board(width=21, height=22, hex_pixel_size=_HEX_SIZE)
+    for coord, terrain in coords.items():
+        board.tiles[coord] = Tile(coord=coord, terrain=terrain)
+    board.tiles[port_a1] = Tile(coord=port_a1, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A)
+    board.tiles[port_a2] = Tile(coord=port_a2, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A)
+    return board
+
+
+def test_wall_board_premise_is_close_by_hex_distance_but_far_by_sea():
+    board = _wall_board()
+    port_a1, port_a2 = board.ports_for(PLAYER_A)
+    assert distance(port_a1, port_a2) == 4
+
+    main_sea = largest_sea_component(board)
+    a1_sea = {n for n in neighbors(port_a1) if n in main_sea}
+    sea_distance = _multi_source_sea_distance(main_sea, a1_sea)
+    a2_sea = [n for n in neighbors(port_a2) if n in sea_distance]
+    assert min(sea_distance[n] for n in a2_sea) == 22
+
+
+def test_has_allied_ports_within_sea_range_rejects_an_isolated_ally():
+    board = _wall_board()
+    map_config = MapConfig(width=board.width, height=board.height)
+    port_config = PortConfig(max_allied_port_sea_distance_fraction=0.5)  # 0.5 * 22 = 11, less than the real 22
+
+    assert has_allied_ports_within_sea_range(board, map_config, port_config) is False
+
+
+def test_has_allied_ports_within_sea_range_accepts_a_generous_enough_fraction():
+    board = _wall_board()
+    map_config = MapConfig(width=board.width, height=board.height)
+    port_config = PortConfig(max_allied_port_sea_distance_fraction=1.0)  # 1.0 * 22 = 22, exactly the real distance
+
+    assert has_allied_ports_within_sea_range(board, map_config, port_config) is True
+
+
+def test_has_allied_ports_within_sea_range_true_with_only_one_port_per_side():
+    board = _dumbbell_board(two_wide=True)
+
+    assert has_allied_ports_within_sea_range(board, MapConfig(), PortConfig()) is True
 
 
 def test_map_is_playable_requires_every_condition():

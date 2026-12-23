@@ -9,6 +9,7 @@ from tla.replay import (
     ReplayWriter,
     _battle_log_entry_dict,
     _config_dict,
+    _enemy_beliefs_dict,
     _move_log_entry_dict,
     _port_dict,
     _posture_dict,
@@ -130,6 +131,10 @@ def test_task_force_dict_encodes_a_goal():
         retreating=True,
         retreat_turns=2,
         retreat_threat_power=(12, 4),
+        last_strategy="retreat",
+        last_strategy_gate="evaluated",
+        last_visible_threat=True,
+        last_probable_threat=False,
     )
 
     data = _task_force_dict(force)
@@ -144,6 +149,10 @@ def test_task_force_dict_encodes_a_goal():
         "retreating": True,
         "retreat_turns": 2,
         "retreat_threat_power": [12, 4],
+        "last_strategy": "retreat",
+        "last_strategy_gate": "evaluated",
+        "last_visible_threat": True,
+        "last_probable_threat": False,
     }
 
 
@@ -276,6 +285,62 @@ def test_write_final_includes_posture_when_given(tmp_path):
     assert final_record["posture"] == {"2": {"posture": "defensive", "own_hp": 1, "own_damage": 1}}
 
 
+def test_enemy_beliefs_dict_stringifies_player_keys():
+    data = _enemy_beliefs_dict(
+        {
+            PLAYER_A: {"tracked": [], "pools": [{"kind": "battleship", "count": 1, "mass": [[0, 0, 1.0]]}]},
+            PLAYER_B: {"tracked": [], "pools": []},
+        }
+    )
+
+    assert data == {
+        "1": {"tracked": [], "pools": [{"kind": "battleship", "count": 1, "mass": [[0, 0, 1.0]]}]},
+        "2": {"tracked": [], "pools": []},
+    }
+
+
+def test_write_half_turn_includes_enemy_beliefs_when_given(tmp_path):
+    gs = _game_state()
+    path = tmp_path / "replay.jsonl"
+    writer = ReplayWriter(path)
+    writer.write_initial(gs)
+
+    writer.write_half_turn(
+        gs,
+        phase=TurnPhase.MOVE_A,
+        player=PLAYER_A,
+        enemy_beliefs={PLAYER_A: {"tracked": [], "pools": []}},
+    )
+
+    record = json.loads(path.read_text().splitlines()[1])
+    assert record["enemy_beliefs"] == {"1": {"tracked": [], "pools": []}}
+
+
+def test_write_half_turn_enemy_beliefs_empty_when_omitted(tmp_path):
+    gs = _game_state()
+    path = tmp_path / "replay.jsonl"
+    writer = ReplayWriter(path)
+    writer.write_initial(gs)
+
+    writer.write_half_turn(gs, phase=TurnPhase.MOVE_A, player=PLAYER_A)
+
+    record = json.loads(path.read_text().splitlines()[1])
+    assert record["enemy_beliefs"] == {}
+
+
+def test_write_final_includes_enemy_beliefs_when_given(tmp_path):
+    gs = _game_state()
+    path = tmp_path / "replay.jsonl"
+    writer = ReplayWriter(path)
+    writer.write_initial(gs)
+    gs.winner = PLAYER_A
+
+    writer.write_final(gs, enemy_beliefs={PLAYER_B: {"tracked": [], "pools": []}})
+
+    final_record = json.loads(path.read_text().splitlines()[1])
+    assert final_record["enemy_beliefs"] == {"2": {"tracked": [], "pools": []}}
+
+
 def test_write_final_is_idempotent_and_closes_file(tmp_path):
     gs = _game_state()
     path = tmp_path / "replay.jsonl"
@@ -294,6 +359,49 @@ def test_write_final_is_idempotent_and_closes_file(tmp_path):
     assert final_record["type"] == "final"
     assert final_record["winner"] == PLAYER_A
     assert final_record["task_forces"] == []
+
+
+def test_writer_with_no_path_keeps_records_in_memory_only(tmp_path):
+    # No `path` at all -- tla.rendering.game_view.GameView's own default
+    # whenever --replay wasn't passed, so its in-game "Review game?"
+    # prompt can still replay the just-finished game from memory alone.
+    gs = _game_state()
+    writer = ReplayWriter()
+
+    writer.write_initial(gs, seed=7)
+    writer.write_half_turn(gs, phase=TurnPhase.MOVE_A, player=PLAYER_A)
+    gs.winner = PLAYER_A
+    writer.write_final(gs)
+
+    assert [r["type"] for r in writer.records] == ["initial", "half_turn", "final"]
+    assert writer.records[0]["seed"] == 7
+    assert writer.finalized is True
+    # Nothing was ever written to disk -- tmp_path stays empty.
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_writer_with_no_path_write_final_is_still_idempotent():
+    gs = _game_state()
+    writer = ReplayWriter()
+    writer.write_initial(gs)
+
+    gs.winner = PLAYER_A
+    writer.write_final(gs)
+    writer.write_final(gs)  # no-op: must not raise (no file to double-close) or duplicate a record
+
+    assert len([r for r in writer.records if r["type"] == "final"]) == 1
+
+
+def test_writer_with_a_path_still_also_keeps_records_in_memory(tmp_path):
+    # The in-memory list isn't an either/or with on-disk logging -- a
+    # real --replay run gets both.
+    gs = _game_state()
+    writer = ReplayWriter(tmp_path / "replay.jsonl")
+
+    writer.write_initial(gs, seed=1)
+
+    assert [r["type"] for r in writer.records] == ["initial"]
+    assert writer.records[0]["seed"] == 1
 
 
 def test_write_final_includes_task_forces_when_given(tmp_path):

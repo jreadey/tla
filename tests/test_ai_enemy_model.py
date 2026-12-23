@@ -660,6 +660,78 @@ def test_directional_diffusion_only_affects_pools_not_tracked_ships():
     assert tracked.field.mass_near(AxialCoord(-6, 0), 0) < tracked.field.total_mass()
 
 
+def test_belief_snapshot_includes_a_tracked_ships_last_known_state():
+    board = _sea_board()
+    config = Config(fow=FowConfig(enabled=False), fleet=FleetConfig(counts={}))
+    gs = _game_state(board, [], config=config)
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+
+    model._resolve(7, ShipKind.CRUISER, AxialCoord(2, 0), 5, turn=3, surfaced=True)
+
+    snapshot = model.belief_snapshot()
+    assert snapshot["tracked"] == [
+        {
+            "ship_id": 7,
+            "kind": "cruiser",
+            "last_seen_turn": 3,
+            "last_seen_position": [2, 0],
+            "last_known_hp": 5,
+            "last_known_surfaced": True,
+            "currently_certain": True,
+        }
+    ]
+
+
+def test_belief_snapshot_marks_a_diffusing_tracked_ship_as_uncertain():
+    board = _sea_board()
+    config = Config(fow=FowConfig(enabled=False), fleet=FleetConfig(counts={}))
+    gs = _game_state(board, [], config=config)
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    model._resolve(7, ShipKind.CRUISER, AxialCoord(2, 0), 5, turn=1)
+    model._ensure_fields_for_unseen({})  # now out of sight -- gets a diffusing field
+
+    snapshot = model.belief_snapshot()
+    assert snapshot["tracked"][0]["currently_certain"] is False
+
+
+def test_belief_snapshot_encodes_a_kind_pools_mass_as_sparse_triples():
+    board = _sea_board()
+    config = Config(fow=FowConfig(enabled=False), fleet=FleetConfig(counts={}))
+    gs = _game_state(board, [], config=config)
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    pool = model._pool_for(ShipKind.CRUISER)
+    pool.count = 1
+    pool.field.set_point_mass(AxialCoord(4, 0), 1.0)
+
+    snapshot = model.belief_snapshot()
+    assert snapshot["pools"] == [{"kind": "cruiser", "count": 1, "mass": [[4, 0, 1.0]]}]
+
+
+def test_belief_snapshot_omits_a_pool_with_nothing_left_in_it():
+    board = _sea_board()
+    config = Config(fow=FowConfig(enabled=False), fleet=FleetConfig(counts={ShipKind.CRUISER: 1}))
+    gs = _game_state(board, [], config=config)
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    model.observe_ship_sunk(50, ShipKind.CRUISER)  # the only cruiser, never individually tracked
+
+    snapshot = model.belief_snapshot()
+    assert snapshot["pools"] == []
+
+
+def test_belief_snapshot_omits_negligible_mass_cells():
+    board = _sea_board()
+    config = Config(fow=FowConfig(enabled=False), fleet=FleetConfig(counts={}))
+    gs = _game_state(board, [], config=config)
+    model = EnemyModel(gs, PLAYER_A, PLAYER_B)
+    pool = model._pool_for(ShipKind.CRUISER)
+    pool.count = 1
+    pool.field.set_point_mass(AxialCoord(4, 0), 0.999)
+    pool.field.add_point_mass(AxialCoord(5, 0), 0.0005)
+
+    snapshot = model.belief_snapshot()
+    assert snapshot["pools"][0]["mass"] == [[4, 0, 0.999]]
+
+
 def test_most_threatened_own_port_none_with_no_controlled_ports():
     board = _sea_board()
     config = Config(fow=FowConfig(enabled=True), fleet=FleetConfig(counts={}))

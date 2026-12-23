@@ -15,11 +15,15 @@ def _board_with_ports(*coords: AxialCoord, owner=PLAYER_A) -> Board:
 
 
 def _game_state(
-    board: Board, points_per_turn: int = 20, build_order: list[ShipKind] | None = None
+    board: Board,
+    points_per_turn: int = 20,
+    build_order: list[ShipKind] | None = None,
+    max_ships: int = 0,
 ) -> GameState:
-    production = ProductionConfig(points_per_turn=points_per_turn)
+    fields = {"points_per_turn": points_per_turn, "max_ships": max_ships}
     if build_order is not None:
-        production = ProductionConfig(points_per_turn=points_per_turn, build_order=build_order)
+        fields["build_order"] = build_order
+    production = ProductionConfig(**fields)
     return GameState(config=Config(production=production), board=board, ships={})
 
 
@@ -143,7 +147,11 @@ def test_run_production_gives_nothing_to_an_occupied_port():
     assert port1 not in gs.players[PLAYER_A].port_production
 
 
-def test_run_production_gives_nothing_to_a_full_hp_friendly_occupant():
+def test_run_production_still_banks_points_for_a_full_hp_friendly_occupant():
+    # A friendly occupant (damaged or not) only ever blocks the spawn,
+    # never the earning -- so whatever banks while a ship sits at home
+    # is immediately available the moment it leaves (see
+    # test_run_production_banked_points_survive_a_friendly_occupant_leaving).
     port = AxialCoord(0, 0)
     gs = _game_state(_board_with_ports(port), points_per_turn=20, build_order=[ShipKind.CRUISER])
     resident = Ship(id=1, kind=ShipKind.BATTLESHIP, owner=PLAYER_A, position=port, current_hp=12)  # full HP
@@ -151,8 +159,25 @@ def test_run_production_gives_nothing_to_a_full_hp_friendly_occupant():
 
     run_production(gs, PLAYER_A)
 
-    assert resident.current_hp == 12
-    assert port not in gs.players[PLAYER_A].port_production  # nothing banked -- unchanged from today
+    assert resident.current_hp == 12  # nothing to repair
+    assert gs.players[PLAYER_A].port_production[port].points == 20  # but still banked, not lost
+
+
+def test_run_production_banked_points_survive_a_friendly_occupant_leaving():
+    port = AxialCoord(0, 0)
+    gs = _game_state(_board_with_ports(port), points_per_turn=10, build_order=[ShipKind.PATROL_BOAT])
+    resident = Ship(id=1, kind=ShipKind.BATTLESHIP, owner=PLAYER_A, position=port, current_hp=12)  # full HP
+    gs.ships[1] = resident
+
+    run_production(gs, PLAYER_A)  # banks 10 points, well over patrol boat's cost of 1, but can't spawn -- occupied
+    assert gs.ships.keys() == {1}
+
+    del gs.ships[1]  # the resident sails out, freeing the hex
+    run_production(gs, PLAYER_A)  # 10 banked + 10 new = 20, immediately available
+
+    spawned = [s for s in gs.ships.values() if s.kind == ShipKind.PATROL_BOAT]
+    assert len(spawned) == 1
+    assert spawned[0].position == port
 
 
 def test_run_production_repairs_a_damaged_friendly_occupant():
@@ -374,3 +399,82 @@ def test_handle_port_capture_wipes_the_previous_capturers_progress_on_recapture(
     handle_port_capture(gs, port)  # A retakes it
 
     assert port not in gs.players[PLAYER_B].port_production
+
+
+# -- ProductionConfig.max_ships ----------------------------------------------
+
+
+def _add_filler_ships(gs: GameState, owner, count: int, start_id: int = 1001) -> None:
+    """`count` harmless, out-of-the-way ships for `owner`, just to pad
+    out their living ship count for a max_ships test -- high, odd-gap
+    ids (`next_ship_id` assigns a player's own real spawns 2 apart, so
+    `start_id=1001` safely avoids ever colliding with one) and a
+    position (3, 3) nowhere near any port in these tests' tiny 5x5
+    boards, so they never block a spawn themselves."""
+    for i in range(count):
+        ship_id = start_id + i
+        gs.ships[ship_id] = Ship(
+            id=ship_id, kind=ShipKind.PATROL_BOAT, owner=owner, position=AxialCoord(3, 3), current_hp=2
+        )
+
+
+def test_run_production_withholds_the_spawn_at_the_ship_cap_but_still_banks_points():
+    port = AxialCoord(0, 0)
+    gs = _game_state(
+        _board_with_ports(port), points_per_turn=20, build_order=[ShipKind.PATROL_BOAT], max_ships=1
+    )
+    _add_filler_ships(gs, PLAYER_A, 1)  # already at the cap, elsewhere on the board
+
+    run_production(gs, PLAYER_A)
+
+    assert len(gs.ships) == 1  # no new ship spawned
+    progress = gs.players[PLAYER_A].port_production[port]
+    assert progress.points == 20  # still banked, not spent
+    assert progress.next_index == 0  # build_order position hasn't advanced either
+
+
+def test_run_production_resumes_the_instant_the_count_drops_back_under_the_cap():
+    port = AxialCoord(0, 0)
+    gs = _game_state(
+        _board_with_ports(port), points_per_turn=20, build_order=[ShipKind.PATROL_BOAT], max_ships=1
+    )
+    _add_filler_ships(gs, PLAYER_A, 1)
+
+    run_production(gs, PLAYER_A)
+    assert len(gs.ships) == 1  # withheld, same as above
+
+    del gs.ships[1001]  # that ship is lost -- back under the cap
+    run_production(gs, PLAYER_A)  # 20 banked + 20 new - 1 (patrol boat's cost) spends immediately
+
+    assert len(gs.ships) == 1
+    progress = gs.players[PLAYER_A].port_production[port]
+    assert progress.points == 39
+    assert progress.next_index == 1
+
+
+def test_run_production_max_ships_zero_means_no_cap():
+    port = AxialCoord(0, 0)
+    gs = _game_state(
+        _board_with_ports(port), points_per_turn=20, build_order=[ShipKind.PATROL_BOAT], max_ships=0
+    )
+    _add_filler_ships(gs, PLAYER_A, 50)
+
+    run_production(gs, PLAYER_A)
+
+    assert len(gs.ships) == 51  # the 50 pre-existing plus one newly spawned
+
+
+def test_run_production_cap_is_checked_fresh_per_port_within_the_same_call():
+    # Exactly one slot of room left -- with two ports both ready to spawn
+    # this same call, only the first one processed should actually get
+    # to, since the player is at the cap again immediately afterward.
+    port1, port2 = AxialCoord(0, 0), AxialCoord(2, 0)
+    gs = _game_state(
+        _board_with_ports(port1, port2), points_per_turn=20, build_order=[ShipKind.PATROL_BOAT], max_ships=2
+    )
+    _add_filler_ships(gs, PLAYER_A, 1)
+
+    run_production(gs, PLAYER_A)
+
+    player_a_ships = [s for s in gs.ships.values() if s.owner == PLAYER_A]
+    assert len(player_a_ships) == 2  # the pre-existing filler plus exactly one new spawn
