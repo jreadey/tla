@@ -877,11 +877,17 @@ class Config:
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Config":
-        base = cls()
         if path is None:
-            return base
-        data = json.loads(Path(path).read_text())
-        return _apply_overrides(base, data)
+            return cls()
+        return cls.from_dict(json.loads(Path(path).read_text()))
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Config":
+        """Same override semantics as `load`, applied directly to an
+        already-parsed dict rather than a file path -- for callers with no
+        filesystem to read from (e.g. a browser build running under
+        Pyodide, handed a config object straight from JS)."""
+        return _apply_overrides(cls(), data)
 
 
 def _apply_overrides(base: Config, data: dict) -> Config:

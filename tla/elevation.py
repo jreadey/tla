@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from noise import pnoise2
+try:
+    from noise import pnoise2  # C extension; not loadable under Pyodide (WASM)
+except ImportError:
+    from tla._pnoise2_fallback import pnoise2
 
 Point = tuple[float, float]
 Segment = tuple[Point, Point]
