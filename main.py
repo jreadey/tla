@@ -21,6 +21,7 @@ from tla.config import Config, FleetConfig
 from tla.game_state import new_game
 from tla.rendering.app import compute_default_map_size, run
 from tla.ship import ShipKind
+from tla.supabase_sink import SupabaseSink, pseudo_user_id
 from tla.tile import PLAYER_A, PLAYER_B
 
 # Command-line fleet overrides (--BB/--CV/--CA/--DD/--SS/--PB): the hull
@@ -108,7 +109,28 @@ def main() -> None:
         "committed). Overrides --config's own 'timer.seconds'. Omit, or pass 0, for unlimited time "
         "(the default) -- never applies to an AI-controlled seat.",
     )
+    parser.add_argument(
+        "--supabase-url",
+        type=str,
+        default=None,
+        metavar="URL",
+        help="Push every replay record (same shape as --replay's JSONL, one per half-turn) to this "
+        "Supabase project's REST API as the game is played. Requires --supabase-key too -- see "
+        "supabase_schema.sql for the table/RLS policy this expects. Independent of --replay: either, "
+        "both, or neither may be given.",
+    )
+    parser.add_argument(
+        "--supabase-key",
+        type=str,
+        default=None,
+        metavar="ANON_KEY",
+        help="The Supabase project's public anon key (safe to share -- the same key the browser build "
+        "ships in plain JS). Requires --supabase-url too.",
+    )
     args = parser.parse_args()
+
+    if bool(args.supabase_url) != bool(args.supabase_key):
+        parser.error("--supabase-url and --supabase-key must be given together")
 
     config = Config.load(args.config)
     fleet_flag_values = {kind: getattr(args, flag) for flag, kind in _FLEET_FLAGS.items()}
@@ -122,6 +144,20 @@ def main() -> None:
         config = replace(config, player_kinds={**config.player_kinds, ai_player: "ai"})
     if args.turn_timer is not None:
         config = replace(config, timer=replace(config.timer, seconds=args.turn_timer))
+
+    # Built after player_kinds is finalized above, so the pseudo-ids
+    # (--ai, if given, is the last thing that can still change it) are
+    # correct -- see tla.supabase_sink.pseudo_user_id's own docstring.
+    supabase_sink = (
+        SupabaseSink(
+            args.supabase_url,
+            args.supabase_key,
+            player_a_user_id=pseudo_user_id(config.player_kinds[PLAYER_A]),
+            player_b_user_id=pseudo_user_id(config.player_kinds[PLAYER_B]),
+        )
+        if args.supabase_url
+        else None
+    )
 
     # Auto-fit the map to the current screen so the whole thing is visible
     # without panning, unless the chosen config file explicitly pins a map
@@ -149,6 +185,7 @@ def main() -> None:
         log_enemy_beliefs=args.log_enemy_beliefs,
         seed=seed,
         show_help=args.show_help,
+        supabase_sink=supabase_sink,
     )
 
 

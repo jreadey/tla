@@ -7,6 +7,7 @@ import {
   rgb,
   rgba,
   lighten,
+  dim,
   FOW_VISIBLE_LIGHTEN_AMOUNT,
   MUTUAL_SUNK_CROSSBAR_COLOR,
   EXPLOSION_SECONDS,
@@ -173,14 +174,24 @@ export function drawPathLine(ctx, camera, path, hexSize, strokeStyle) {
 // of war) -- callers are responsible for the "a ship mid-battle is always
 // shown" exception (combat reveals a submerged sub), by not including
 // that ship's id in the set in the first place.
-export function drawShips(ctx, camera, ships, hexSize, hiddenIds = null) {
+//
+// `currentPlayer`, when given, dims every ship that can't currently be
+// moved: the whole opposing fleet (that side can't act right now), plus
+// any of the current player's own ships already out of movement this
+// turn -- same rule and blend as the desktop's own draw_ships. Pass null
+// (the default) to dim nothing, e.g. while no side is "current" yet.
+export function drawShips(ctx, camera, ships, hexSize, hiddenIds = null, currentPlayer = null) {
   for (const ship of ships) {
     if (hiddenIds && hiddenIds.has(ship.id)) continue;
     const [q, r] = ship.position;
     const [wx, wy] = axialToPixel(q, r, hexSize);
     const [sx, sy] = camera.worldToScreen(wx, wy);
-    const color = rgb(PLAYER_COLORS[ship.owner]);
-    drawShipGlyph(ctx, [sx, sy], hexSize * camera.scale, ship.kind, color, {
+    let colorTuple = PLAYER_COLORS[ship.owner];
+    if (currentPlayer != null) {
+      const shouldDim = ship.owner !== currentPlayer || ship.movement_remaining <= 0;
+      if (shouldDim) colorTuple = dim(colorTuple);
+    }
+    drawShipGlyph(ctx, [sx, sy], hexSize * camera.scale, ship.kind, rgb(colorTuple), {
       submerged: !ship.surfaced,
     });
   }

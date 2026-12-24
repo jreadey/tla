@@ -404,6 +404,30 @@ def test_writer_with_a_path_still_also_keeps_records_in_memory(tmp_path):
     assert writer.records[0]["seed"] == 1
 
 
+def test_writer_pushes_every_record_to_a_given_supabase_sink():
+    gs = _game_state()
+
+    class _FakeSink:
+        def __init__(self):
+            self.written = []
+
+        def write(self, record):
+            self.written.append(record)
+
+    sink = _FakeSink()
+    writer = ReplayWriter(supabase_sink=sink)
+
+    writer.write_initial(gs, seed=1)
+    writer.write_half_turn(gs, phase=TurnPhase.MOVE_A, player=PLAYER_A)
+    gs.winner = PLAYER_A
+    writer.write_final(gs)
+
+    assert [r["type"] for r in sink.written] == ["initial", "half_turn", "final"]
+    # Same records as the in-memory/local-file path got -- one shape,
+    # pushed to every configured destination.
+    assert sink.written == writer.records
+
+
 def test_write_final_includes_task_forces_when_given(tmp_path):
     gs = _game_state()
     path = tmp_path / "replay.jsonl"

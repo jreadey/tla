@@ -10,6 +10,7 @@ import arcade
 from tla.game_state import GameState
 from tla.rendering.game_view import GameView
 from tla.rendering.hex_render import board_pixel_bounds
+from tla.supabase_sink import SupabaseSink
 
 # Leave room for OS chrome (menu bar, dock, window title bar) around the
 # window rather than filling the whole physical screen.
@@ -76,6 +77,7 @@ def run(
     log_enemy_beliefs: bool = False,
     seed: int | None = None,
     show_help: bool = False,
+    supabase_sink: SupabaseSink | None = None,
 ) -> None:
     board = game_state.board
     natural_min_x, natural_min_y, natural_max_x, natural_max_y = board_pixel_bounds(
@@ -107,6 +109,7 @@ def run(
             log_enemy_beliefs=log_enemy_beliefs,
             seed=seed,
             show_help=show_help,
+            supabase_sink=supabase_sink,
         )
     )
     arcade.run()

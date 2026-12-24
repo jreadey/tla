@@ -9,19 +9,22 @@ missing).
 
 ```
 web/
-├── index.html          # the whole page
+├── index.html              # the whole page
 ├── js/
-│   ├── main.js         # entry point (ES module)
-│   ├── engine.js       # Pyodide bootstrap + engine calls
-│   ├── game.js         # input handling, game loop, HUD orchestration
-│   ├── render.js       # canvas drawing
-│   ├── hud.js          # scoreboard/timer/toasts/overlays drawing
-│   ├── hexgrid.js      # hex math
-│   ├── ship_glyphs.js  # vector ship icons
-│   ├── sound.js        # Web Audio sfx
-│   └── map_worker.js   # Web Worker: map generation off the main thread
-├── assets/sfx/*.wav    # 3 small sound files
-└── dist/tla_engine.zip # the Python engine, zipped -- see build step below
+│   ├── main.js             # entry point (ES module)
+│   ├── engine.js           # Pyodide bootstrap + engine calls
+│   ├── game.js             # input handling, game loop, HUD orchestration
+│   ├── render.js           # canvas drawing
+│   ├── colors.js           # terrain/ship color palette
+│   ├── hud.js               # scoreboard/timer/toasts/overlays drawing
+│   ├── hexgrid.js          # hex math
+│   ├── ship_glyphs.js      # vector ship icons
+│   ├── sound.js            # Web Audio sfx
+│   ├── supabase_sink.js    # optional replay-sync writer, see below
+│   ├── supabase_config.example.js  # template, see below -- do NOT copy supabase_config.js itself
+│   └── map_worker.js       # Web Worker: map generation off the main thread
+├── assets/sfx/*.wav        # 3 small sound files
+└── dist/tla_engine.zip     # the Python engine, zipped -- see build step below
 ```
 
 **Important**: `dist/tla_engine.zip` is gitignored in this repo -- it's a
@@ -69,6 +72,37 @@ Visit `/web/index.html` (or wherever `index.html` ends up), check the
 browser console for errors. A fresh load takes a few seconds (Pyodide
 boot + map generation, off the main thread in a Worker so the tab stays
 responsive).
+
+## Optional: Supabase replay sync (7b1)
+
+Every half-turn can optionally be pushed to a Supabase table as the game
+is played -- groundwork for eventual multiplayer move sync, opt-in and
+silent-failing if not configured.
+
+- Run `supabase_schema.sql` (repo root) once in the target Supabase
+  project's SQL editor -- creates `tla_events` (one JSONB row per
+  record) with an insert/select-only RLS policy for the `anon` role, plus
+  `tla_games` (one row per game: players, started_at, turn_number,
+  half_turn_count, winner), kept in sync automatically by a trigger --
+  a "my games" listing page should read from `tla_games`, not aggregate
+  `tla_events` itself. Run this against the **production** Supabase
+  project (not the dev project this repo's own local testing uses) --
+  these are two separate Supabase projects with separate URLs/keys.
+- Create `web/js/supabase_config.js` from `web/js/supabase_config.example.js`
+  and fill in the production project's `SUPABASE_URL`/`SUPABASE_ANON_KEY`.
+  This file is gitignored in this repo on purpose (see the comment in the
+  example file) -- **do not copy this repo's own `supabase_config.js`**
+  (it points at the dev project, and may not even exist in your checkout
+  since it's gitignored); create a fresh one in the Hugo repo instead, with
+  its own credentials. Missing/blank = Supabase sync disabled, the safe
+  default if this step is skipped. The anon key is meant to be public --
+  safe to commit in the Hugo repo, same key the desktop app's
+  `--supabase-url`/`--supabase-key` flags would use for the same project.
+  The RLS policy is the actual security boundary, not key secrecy -- see
+  `tla/supabase_sink.py`'s module docstring if that tradeoff needs
+  revisiting later.
+- Nothing else to wire up -- `web/js/supabase_sink.js` fires
+  automatically once `supabase_config.js` provides both values.
 
 ## Things worth a product decision on the Hugo side (not blocking)
 

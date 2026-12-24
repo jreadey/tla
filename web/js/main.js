@@ -1,5 +1,6 @@
 import { bootEngine, newGameFromPayload } from "./engine.js";
 import { startGame } from "./game.js";
+import { SupabaseSink, pseudoUserId } from "./supabase_sink.js";
 
 const STATUS_EL = document.getElementById("status");
 const CANVAS = document.getElementById("board");
@@ -38,6 +39,17 @@ function generateMapInWorker(configData, seed) {
   });
 }
 
+// supabase_config.js is gitignored and per-deployment (see
+// supabase_config.example.js) -- a checkout/deployment with no such file
+// just disables Supabase sync rather than failing to load at all.
+async function loadSupabaseConfig() {
+  try {
+    return await import("./supabase_config.js");
+  } catch {
+    return { SUPABASE_URL: "", SUPABASE_ANON_KEY: "" };
+  }
+}
+
 async function main() {
   resizeCanvasToWindow();
   window.addEventListener("resize", resizeCanvasToWindow);
@@ -50,10 +62,25 @@ async function main() {
   // call new_game) runs independently of this thread's -- concurrently,
   // not blocking each other, rather than paying for Pyodide's startup
   // cost twice in sequence.
-  const [engine, payload] = await Promise.all([bootEngine(), generateMapInWorker(DEFAULT_CONFIG, seed)]);
+  const [engine, payload, { SUPABASE_URL, SUPABASE_ANON_KEY }] = await Promise.all([
+    bootEngine(),
+    generateMapInWorker(DEFAULT_CONFIG, seed),
+    loadSupabaseConfig(),
+  ]);
 
   const game = newGameFromPayload(engine, DEFAULT_CONFIG, payload);
-  startGame(engine, CANVAS, STATUS_EL, game);
+  game.seed = seed;
+  // DEFAULT_CONFIG.player_kinds only lists overrides (Config's own
+  // default is "human" for a side it omits) -- same fallback Config.
+  // from_dict's _apply_overrides applies on the Python side.
+  const supabaseSink =
+    SUPABASE_URL && SUPABASE_ANON_KEY
+      ? new SupabaseSink(SUPABASE_URL, SUPABASE_ANON_KEY, {
+          playerAUserId: pseudoUserId(DEFAULT_CONFIG.player_kinds?.a ?? "human"),
+          playerBUserId: pseudoUserId(DEFAULT_CONFIG.player_kinds?.b ?? "human"),
+        })
+      : null;
+  startGame(engine, CANVAS, STATUS_EL, game, supabaseSink);
 }
 
 main().catch((err) => {

@@ -27,6 +27,19 @@ export function lighten([r, g, b], amount) {
   ];
 }
 
+// Blend toward neutral gray -- used for a ship that can't currently be
+// moved: either it's not the current player's, or it's theirs but
+// already out of movement this turn. Same formula/amount as the
+// desktop's own _dim.
+export function dim([r, g, b], amount = 0.55) {
+  const gray = 120;
+  return [
+    Math.round(r + (gray - r) * amount),
+    Math.round(g + (gray - g) * amount),
+    Math.round(b + (gray - b) * amount),
+  ];
+}
+
 export const PORT_COLORS = Object.fromEntries(
   Object.entries(PLAYER_COLORS).map(([player, color]) => [player, lighten(color, 0.55)]),
 );

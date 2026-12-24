@@ -5,11 +5,15 @@ from tla.game_state import new_game
 from tla.hexgrid import AxialCoord
 from tla.ship import ShipKind
 from tla.tile import PLAYER_A, PLAYER_B
+from tla.replay import final_record, half_turn_record, initial_record
 from tla.web_bridge import (
     board_dict,
     config_dict,
+    final_replay_record,
     game_state_from_dict,
+    half_turn_replay_record,
     hidden_ship_ids_dict,
+    initial_replay_record,
     new_game_payload,
     ships_dict,
     turn_dict,
@@ -183,3 +187,25 @@ def test_game_state_from_dict_result_is_actually_playable():
     ship = next(iter(game_state.ships.values()))
     reachable = reachable_hexes(ship, game_state)
     assert len(reachable) > 0
+
+
+def test_initial_replay_record_matches_the_desktop_shape():
+    game_state = _small_game()
+    assert initial_replay_record(game_state, seed=7) == initial_record(game_state, seed=7)
+
+
+def test_half_turn_replay_record_matches_the_desktop_shape_and_reads_live_phase_player():
+    game_state = _small_game()
+    data = half_turn_replay_record(game_state)
+    assert data == half_turn_record(game_state, phase=game_state.phase, player=game_state.current_player)
+    assert data["player"] == game_state.current_player
+    assert data["phase"] == game_state.phase.value
+    # No AI-internal diagnostics -- opt-in even on the desktop, and the
+    # web build has none to offer.
+    assert data["task_forces"] == []
+    assert data["posture"] == {}
+
+
+def test_final_replay_record_matches_the_desktop_shape():
+    game_state = _small_game()
+    assert final_replay_record(game_state) == final_record(game_state)

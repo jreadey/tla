@@ -104,8 +104,15 @@ function shipTooltipLines(ship, shipStatsCfg) {
 // initial GameState gets built (synchronously on this thread, or handed
 // off from a map-generation Web Worker) before handing it here; this
 // function only ever drives an existing one.
-export function startGame(engine, canvas, statusEl, game) {
-  const { gameState, turnManager, aiPolicy } = game;
+// `supabaseSink`, if given (see web/js/supabase_sink.js, only
+// constructed by main.js when both a URL and an anon key are
+// configured), gets the same {initial, half_turn, final} records the
+// desktop's --supabase-url/--supabase-key path pushes -- built from the
+// exact same tla.replay functions via tla.web_bridge's own wrappers, so
+// there's one record shape regardless of which of the three writers
+// (local JSONL, desktop->Supabase, web->Supabase) produced it.
+export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
+  const { gameState, turnManager, aiPolicy, seed } = game;
   let snap = snapshot(engine, gameState);
   const hexSize = snap.board.hex_pixel_size;
   const camera = createCamera(canvas, snap.board.tiles, hexSize);
@@ -161,6 +168,16 @@ export function startGame(engine, canvas, statusEl, game) {
   // (diffing which ship ids disappeared between one refresh and the next).
   let lastShipsById = new Map(snap.ships.map((s) => [s.id, s]));
   const shipsLostTotal = { 1: 0, 2: 0 };
+
+  // True once the "final" Supabase record has been pushed -- checked
+  // every refresh() once a winner exists, same as the desktop checking
+  // every frame and relying on ReplayWriter.finalized to no-op after the
+  // first (see GameView.on_draw's own comment on that).
+  let finalRecordWritten = false;
+
+  if (supabaseSink) {
+    supabaseSink.write(toPlainJs(engine.bridge.initial_replay_record(gameState, seed ?? null)));
+  }
 
   // Fog of war -- recomputed in refresh() (only when config.fow.enabled;
   // both stay null otherwise, same as the desktop's own no-op
@@ -230,7 +247,7 @@ export function startGame(engine, canvas, statusEl, game) {
       drawHexHighlight(ctx, camera, pendingAttackHex[0], pendingAttackHex[1], hexSize, ATTACK_HIGHLIGHT);
     }
     drawSunkCrossbars(ctx, camera, sunkMarks, hexSize);
-    drawShips(ctx, camera, snap.ships, hexSize, hiddenShipIds);
+    drawShips(ctx, camera, snap.ships, hexSize, hiddenShipIds, snap.turn.current_player);
     drawExplosions(ctx, camera, explosions, hexSize);
 
     const shipCounts = { 1: 0, 2: 0 };
@@ -346,6 +363,10 @@ export function startGame(engine, canvas, statusEl, game) {
       if (!current.has(id)) shipsLostTotal[ship.owner]++;
     }
     lastShipsById = current;
+    if (supabaseSink && snap.turn.winner != null && !finalRecordWritten) {
+      finalRecordWritten = true;
+      supabaseSink.write(toPlainJs(engine.bridge.final_replay_record(gameState)));
+    }
     updateFogOfWar();
     redraw();
     updateStatus();
@@ -542,6 +563,13 @@ export function startGame(engine, canvas, statusEl, game) {
   // read before that call resets them -- same deferral as the desktop's
   // own pending_turn_report.
   function endMovementPhase() {
+    if (supabaseSink) {
+      // phase/current_player still reflect the half-turn that just
+      // finished at this exact point -- must run before
+      // reallyEndMovementPhase()'s turn_manager.end_movement_phase()
+      // call advances them. See half_turn_replay_record's own docstring.
+      supabaseSink.write(toPlainJs(engine.bridge.half_turn_replay_record(gameState)));
+    }
     if (snap.turn.phase === "move_b") {
       const stats = {};
       for (const [player, s] of Object.entries(snap.turn.turn_stats)) stats[player] = s;

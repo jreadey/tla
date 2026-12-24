@@ -220,5 +220,8 @@ __marimo__/
 # generated replay logs
 logs/
 
+# per-deployment Supabase project config (see web/js/supabase_config.example.js)
+web/js/supabase_config.js
+
 # macOS
 .DS_Store

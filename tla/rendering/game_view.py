@@ -26,6 +26,7 @@ from tla.movement import (
     validate_path,
 )
 from tla.replay import ReplayWriter
+from tla.supabase_sink import SupabaseSink
 from tla.rendering.hex_render import (
     PATH_HIGHLIGHT_COLOR,
     PATH_LINE_COLOR,
@@ -355,6 +356,7 @@ class GameView(arcade.View):
         log_enemy_beliefs: bool = False,
         seed: int | None = None,
         show_help: bool = False,
+        supabase_sink: SupabaseSink | None = None,
     ) -> None:
         super().__init__()
         self.game_state = game_state
@@ -410,7 +412,7 @@ class GameView(arcade.View):
         # in-memory records are what the in-game "Review game?" prompt
         # (see _open_review) replays from, so that always works even for
         # a game started with no --replay flag at all.
-        self.replay_writer = ReplayWriter(replay_path)
+        self.replay_writer = ReplayWriter(replay_path, supabase_sink=supabase_sink)
         # Saved *relative to replay_path's own directory*, not as given on
         # the command line -- replay_gui.py resolves it the same way at
         # read time (against wherever the .jsonl actually is then, not the

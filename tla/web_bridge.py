@@ -21,7 +21,16 @@ from tla.config import Config
 from tla.fow import is_hidden, visible_hexes_for
 from tla.game_state import GameState, new_game
 from tla.hexgrid import AxialCoord
-from tla.replay import _battle_log_entry_dict, _config_dict, _ship_dict, _tile_dict, _turn_stats_dict
+from tla.replay import (
+    _battle_log_entry_dict,
+    _config_dict,
+    _ship_dict,
+    _tile_dict,
+    _turn_stats_dict,
+    final_record,
+    half_turn_record,
+    initial_record,
+)
 from tla.ship import Ship, ShipKind
 from tla.tile import PlayerId, Tile, TerrainType
 
@@ -171,3 +180,33 @@ def game_state_from_dict(config: Config, board_data: dict, ships_data: list[dict
 
     next_ship_id = {int(player): sid for player, sid in next_ship_id_data.items()}
     return GameState(config=config, board=board, ships=ships, next_ship_id=next_ship_id)
+
+
+# ---------------------------------------------------------------------
+# Replay records for the web build's own Supabase sink (see
+# web/js/supabase_sink.js) -- same shape `tla.replay.ReplayWriter`
+# produces for the desktop's local JSONL/--supabase-url path, built here
+# from the same module-level `tla.replay` functions rather than a second
+# copy, so there is exactly one definition of each record's shape
+# regardless of which of the three writers (local file, desktop->
+# Supabase, web->Supabase) is asking for one. No AI-internal diagnostics
+# (task_forces/posture/enemy_beliefs) -- those are opt-in even on the
+# desktop and nothing in the web build has them to offer.
+# ---------------------------------------------------------------------
+
+
+def initial_replay_record(game_state: GameState, seed: int | None = None) -> dict:
+    return initial_record(game_state, seed=seed)
+
+
+def half_turn_replay_record(game_state: GameState) -> dict:
+    """`phase`/`player` are read off `game_state` itself, not passed in --
+    call this *before* `tla.turn_manager.TurnManager.end_movement_phase`
+    runs (same timing `tla.rendering.game_view.GameView.
+    _end_movement_phase` uses for the desktop), so they still reflect the
+    half-turn that just finished rather than the one about to start."""
+    return half_turn_record(game_state, phase=game_state.phase, player=game_state.current_player)
+
+
+def final_replay_record(game_state: GameState) -> dict:
+    return final_record(game_state)

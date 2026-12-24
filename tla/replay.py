@@ -56,6 +56,7 @@ from tla.ai.task_force import TaskForce
 from tla.config import Config
 from tla.game_state import BattleLogEntry, GameState, MoveLogEntry, TurnPhase, TurnStats
 from tla.ship import Ship
+from tla.supabase_sink import SupabaseSink
 from tla.tile import PlayerId, Tile
 
 
@@ -198,6 +199,81 @@ def _task_force_dict(force: TaskForce) -> dict:
     }
 
 
+def initial_record(
+    game_state: GameState, *, seed: int | None = None, belief_path: str | None = None
+) -> dict:
+    """`belief_path` (as given on the command line, not resolved) is just
+    carried along for `replay_gui.py` to auto-locate the paired HDF5
+    belief file (see `tla.ai.belief_store`) without needing it passed
+    again explicitly -- None if `--belief` wasn't used. Module-level (not
+    a `ReplayWriter` method) so `tla.web_bridge`/`tla.supabase_sink` can
+    build the exact same shape without needing a `ReplayWriter` instance
+    of their own -- one canonical record shape, reused by the local
+    JSONL log, the in-game replay-review prompt, and anything pushing
+    these records to Supabase (desktop or web)."""
+    board = game_state.board
+    return {
+        "type": "initial",
+        "seed": seed,
+        "belief_path": belief_path,
+        "config": _config_dict(game_state.config),
+        "board": {
+            "width": board.width,
+            "height": board.height,
+            "hex_pixel_size": board.hex_pixel_size,
+            "tiles": [_tile_dict(tile) for tile in board.tiles.values()],
+        },
+        "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
+    }
+
+
+def half_turn_record(
+    game_state: GameState,
+    *,
+    phase: TurnPhase,
+    player: PlayerId,
+    task_forces: list[TaskForce] | None = None,
+    posture: dict[PlayerId, dict] | None = None,
+    enemy_beliefs: dict[PlayerId, dict] | None = None,
+) -> dict:
+    return {
+        "type": "half_turn",
+        "turn_number": game_state.turn_number,
+        "player": player,
+        "phase": phase.value,
+        "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
+        "ports": _ports(game_state),
+        "turn_stats": _turn_stats_dict(game_state.turn_stats),
+        "battle_log": [_battle_log_entry_dict(e) for e in game_state.battle_log],
+        "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],
+        "task_forces": [_task_force_dict(f) for f in (task_forces or [])],
+        "posture": _posture_dict(posture or {}),
+        "enemy_beliefs": _enemy_beliefs_dict(enemy_beliefs or {}),
+    }
+
+
+def final_record(
+    game_state: GameState,
+    *,
+    task_forces: list[TaskForce] | None = None,
+    posture: dict[PlayerId, dict] | None = None,
+    enemy_beliefs: dict[PlayerId, dict] | None = None,
+) -> dict:
+    return {
+        "type": "final",
+        "turn_number": game_state.turn_number,
+        "winner": game_state.winner,
+        "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
+        "ports": _ports(game_state),
+        "turn_stats": _turn_stats_dict(game_state.turn_stats),
+        "battle_log": [_battle_log_entry_dict(e) for e in game_state.battle_log],
+        "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],
+        "task_forces": [_task_force_dict(f) for f in (task_forces or [])],
+        "posture": _posture_dict(posture or {}),
+        "enemy_beliefs": _enemy_beliefs_dict(enemy_beliefs or {}),
+    }
+
+
 class ReplayWriter:
     """Builds one record per call -- an "initial" record, then one
     "half_turn" record per player movement phase, then a single "final"
@@ -208,10 +284,18 @@ class ReplayWriter:
     `self.records` is the only record of the game, never touching disk --
     this is how tla.rendering.game_view.GameView's in-game "Review game?"
     prompt (see `GameView._open_review`) can always replay the game that
-    was just played, whether or not --replay was passed."""
+    was just played, whether or not --replay was passed.
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    `supabase_sink`, if given (see `tla.supabase_sink.SupabaseSink`, wired
+    up by main.py's --supabase-url/--supabase-key flags), also pushes
+    every record to a Supabase table over its REST API -- opt-in, and
+    independent of local file logging (a game with neither --replay nor
+    Supabase configured still builds `self.records` in memory only, for
+    the in-game review prompt)."""
+
+    def __init__(self, path: str | Path | None = None, *, supabase_sink: SupabaseSink | None = None) -> None:
         self._file = open(path, "w") if path is not None else None
+        self._supabase_sink = supabase_sink
         self.records: list[dict] = []
         self.finalized = False
 
@@ -220,30 +304,13 @@ class ReplayWriter:
         if self._file is not None:
             self._file.write(json.dumps(record) + "\n")
             self._file.flush()
+        if self._supabase_sink is not None:
+            self._supabase_sink.write(record)
 
     def write_initial(
         self, game_state: GameState, *, seed: int | None = None, belief_path: str | None = None
     ) -> None:
-        """`belief_path` (as given on the command line, not resolved) is
-        just carried along for `replay_gui.py` to auto-locate the paired
-        HDF5 belief file (see `tla.ai.belief_store`) without needing it
-        passed again explicitly -- None if `--belief` wasn't used."""
-        board = game_state.board
-        self._write(
-            {
-                "type": "initial",
-                "seed": seed,
-                "belief_path": belief_path,
-                "config": _config_dict(game_state.config),
-                "board": {
-                    "width": board.width,
-                    "height": board.height,
-                    "hex_pixel_size": board.hex_pixel_size,
-                    "tiles": [_tile_dict(tile) for tile in board.tiles.values()],
-                },
-                "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
-            }
-        )
+        self._write(initial_record(game_state, seed=seed, belief_path=belief_path))
 
     def write_half_turn(
         self,
@@ -256,20 +323,9 @@ class ReplayWriter:
         enemy_beliefs: dict[PlayerId, dict] | None = None,
     ) -> None:
         self._write(
-            {
-                "type": "half_turn",
-                "turn_number": game_state.turn_number,
-                "player": player,
-                "phase": phase.value,
-                "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
-                "ports": _ports(game_state),
-                "turn_stats": _turn_stats_dict(game_state.turn_stats),
-                "battle_log": [_battle_log_entry_dict(e) for e in game_state.battle_log],
-                "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],
-                "task_forces": [_task_force_dict(f) for f in (task_forces or [])],
-                "posture": _posture_dict(posture or {}),
-                "enemy_beliefs": _enemy_beliefs_dict(enemy_beliefs or {}),
-            }
+            half_turn_record(
+                game_state, phase=phase, player=player, task_forces=task_forces, posture=posture, enemy_beliefs=enemy_beliefs
+            )
         )
 
     def write_final(
@@ -285,21 +341,7 @@ class ReplayWriter:
         records or writing to a closed file."""
         if self.finalized:
             return
-        self._write(
-            {
-                "type": "final",
-                "turn_number": game_state.turn_number,
-                "winner": game_state.winner,
-                "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
-                "ports": _ports(game_state),
-                "turn_stats": _turn_stats_dict(game_state.turn_stats),
-                "battle_log": [_battle_log_entry_dict(e) for e in game_state.battle_log],
-                "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],
-                "task_forces": [_task_force_dict(f) for f in (task_forces or [])],
-                "posture": _posture_dict(posture or {}),
-                "enemy_beliefs": _enemy_beliefs_dict(enemy_beliefs or {}),
-            }
-        )
+        self._write(final_record(game_state, task_forces=task_forces, posture=posture, enemy_beliefs=enemy_beliefs))
         self.finalized = True
         if self._file is not None:
             self._file.close()
