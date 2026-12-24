@@ -25,14 +25,47 @@
 create table if not exists tla_events (
   id bigint generated always as identity primary key,
   game_id uuid not null,
+  -- Each writer's own local count of records it has pushed for this
+  -- game -- informational only (see the dropped-constraint note just
+  -- below), not something a reader should order by or rely on for
+  -- uniqueness. `id`/`created_at` are the real, always-correct ordering.
   seq integer not null,
   type text not null check (type in ('initial', 'half_turn', 'final')),
   player_a_user_id text not null default 'anon',
   player_b_user_id text not null default 'anon',
   payload jsonb not null,
-  created_at timestamptz not null default now(),
-  unique (game_id, seq)
+  created_at timestamptz not null default now()
 );
+
+-- A real two-human game has *two* independent writers (one per seat's
+-- own browser, see web/js/main.js's multiplayer hand-off) pushing to the
+-- same game_id, each with its own `seq` counter starting at 0 -- so
+-- `unique (game_id, seq)` (this table's original shape, back when a
+-- single writer per game was the only case that existed) is actively
+-- wrong now: it rejects the second writer's very first row as a
+-- duplicate of the first writer's (seen in practice: a real `23505
+-- duplicate key value violates unique constraint` on a genuine second-
+-- seat write). Dropped here rather than widened to `unique (game_id,
+-- writer_seat, seq)`, since nothing ever actually needed cross-writer
+-- sequencing or dedup -- `id`/`created_at` already give true ordering,
+-- and a client-side retry producing a true duplicate row is a harmless,
+-- never-observed edge case, not worth a schema field just to guard
+-- against. Looked up and dropped by its actual name rather than a
+-- guessed one (Postgres's own default-naming convention for this
+-- shape, `tla_events_game_id_seq_key`, turned out not to match the
+-- live project's real constraint) -- a no-op if there's genuinely none
+-- to drop, so safe to run on a fresh install too.
+do $$
+declare
+  r record;
+begin
+  for r in
+    select conname from pg_constraint
+    where conrelid = 'tla_events'::regclass and contype = 'u'
+  loop
+    execute format('alter table tla_events drop constraint %I', r.conname);
+  end loop;
+end $$;
 
 alter table tla_events enable row level security;
 
@@ -59,10 +92,10 @@ create policy "tla_events anon insert" on tla_events
   to anon
   with check (true);
 
--- Read access is for the eventual multiplayer sync (one client reading
--- the other's moves for the same game_id) -- not used yet, but the
--- per-half-turn granularity was chosen specifically so this table can
--- serve that later without a schema change.
+-- Read access is for multiplayer sync (one client reading the other's
+-- moves for the same game_id) -- used by web/js/spectate.js's initial
+-- fetch, and by Realtime below (Realtime's own delivery decision for a
+-- given client is gated by this same policy, not a separate one).
 create policy "tla_events anon select" on tla_events
   for select
   to anon
@@ -71,6 +104,22 @@ create policy "tla_events anon select" on tla_events
 -- No update/delete policy is created, so neither is possible for the
 -- anon role (RLS defaults to deny) -- a record, once written, is
 -- immutable from the client side.
+
+-- Lets a client subscribe to live INSERTs on this table (Supabase
+-- Realtime, over a websocket) -- what web/js/spectate.js uses to learn
+-- the moment another tab's move lands, instead of polling. Tables aren't
+-- Realtime-enabled by default, hence this; wrapped in an existence check
+-- since `alter publication ... add table` isn't itself re-runnable like
+-- the `create table if not exists`/`create or replace` statements above.
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'tla_events'
+  ) then
+    alter publication supabase_realtime add table tla_events;
+  end if;
+end $$;
 
 
 -- tla_games: one row per game, kept in sync with tla_events by the

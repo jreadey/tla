@@ -444,7 +444,7 @@ const SHIP_KIND_LABELS = {
   patrol_boat: "Patrol Boat",
 };
 
-export function drawHelpOverlay(ctx, canvas, page, shipStats) {
+export function drawHelpOverlay(ctx, canvas, page, shipStats, combatConfig) {
   drawDimOverlay(ctx, canvas, HELP_FADE);
   const width = 640;
   const height = 520;
@@ -514,6 +514,26 @@ export function drawHelpOverlay(ctx, canvas, page, shipStats) {
       }
       y += rowHeight;
     }
+
+    // Read live off the game's own combat config (not hardcoded), same
+    // reasoning as the stats table above -- stays correct under a dev
+    // config that overrides these.
+    const amount = combatConfig?.ac_bonus_amount ?? 1;
+    const radius = combatConfig?.ac_bonus_radius ?? 2;
+    ctx.textAlign = "left";
+    ctx.font = "12px sans-serif";
+    ctx.fillStyle = HELP_FOOTER;
+    ctx.fillText(
+      `Each carrier adds +${amount} to any friendly battle within ${radius} hexes`,
+      left + padding,
+      y + 16,
+    );
+    ctx.fillText("(no bonus against a submerged submarine).", left + padding, y + 34);
+    ctx.fillText(
+      "ASW is the attack value used instead of Attack against a submerged submarine.",
+      left + padding,
+      y + 56,
+    );
   }
 
   ctx.textAlign = "center";

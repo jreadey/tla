@@ -197,12 +197,24 @@ class GameState:
         self.winner = check_elimination(self)
 
 
-def new_game(config: Config, seed: int) -> GameState:
-    board = generate_map(config.map, config.ports, seed=seed)
-    ships = place_initial_fleets(board, config, seed)
+def next_ship_id_after(ships: dict[int, Ship]) -> dict[PlayerId, int]:
+    """Derives next_ship_id the same way `new_game` always has -- each
+    side's next id continues on from its own highest existing ship id (or
+    that side's own GameState.next_ship_id default, if it somehow has no
+    ships at all). Only valid for a fresh fleet with no production yet
+    (true right after `new_game` itself, and equally true of a game's
+    `initial` replay/Supabase record -- see
+    tla.web_bridge.game_state_from_initial_record, which needs this same
+    derivation for a record that doesn't carry next_ship_id separately)."""
     default_start = {PLAYER_A: 1, PLAYER_B: 2}  # matches GameState.next_ship_id's own default
-    next_ship_id = {
+    return {
         player: max((sid for sid, s in ships.items() if s.owner == player), default=default_start[player] - 2) + 2
         for player in (PLAYER_A, PLAYER_B)
     }
+
+
+def new_game(config: Config, seed: int) -> GameState:
+    board = generate_map(config.map, config.ports, seed=seed)
+    ships = place_initial_fleets(board, config, seed)
+    next_ship_id = next_ship_id_after(ships)
     return GameState(config=config, board=board, ships=ships, next_ship_id=next_ship_id)

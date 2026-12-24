@@ -2,8 +2,9 @@
 
 Source: the `web/` directory in this repo (hex-grid naval strategy game,
 Python engine running in-browser via Pyodide). Fully self-contained,
-vs-AI only (no multiplayer yet -- that's a deliberate future phase, not
-missing).
+vs-AI only for actual play (real two-human PvP is a deliberate future
+phase, not missing) -- though live *spectating* of an in-progress game
+already works, see the Supabase section below.
 
 ## Files to copy
 
@@ -21,6 +22,7 @@ web/
 │   ├── ship_glyphs.js      # vector ship icons
 │   ├── sound.js            # Web Audio sfx
 │   ├── supabase_sink.js    # optional replay-sync writer, see below
+│   ├── spectate.js         # optional live-spectate mode (?game=<id>), see below
 │   ├── supabase_config.example.js  # template, see below -- do NOT copy supabase_config.js itself
 │   └── map_worker.js       # Web Worker: map generation off the main thread
 ├── assets/sfx/*.wav        # 3 small sound files
@@ -103,6 +105,76 @@ silent-failing if not configured.
   revisiting later.
 - Nothing else to wire up -- `web/js/supabase_sink.js` fires
   automatically once `supabase_config.js` provides both values.
+
+## Optional: live spectating (`?game=<id>`)
+
+Opening the page with `?game=<a game's id>` in the URL watches that game
+live from another tab, instead of starting a new one -- `web/js/
+spectate.js`, no Pyodide/engine boot needed for this (it renders straight
+from the Supabase rows). A host playing with Supabase configured logs a
+shareable link for this to the browser console on game start.
+
+Needs one more one-time step in `supabase_schema.sql` beyond the above:
+it also enables Supabase Realtime (a websocket push, not polling) on
+`tla_events`, since tables aren't Realtime-enabled there by default --
+already in the schema file as an idempotent `do $$ ... end $$` block, so
+running the whole file once covers both pieces.
+
+This is groundwork for real multiplayer, not real multiplayer yet --
+there's no way for two humans to each drive their own seat's input in
+the same game today, only to watch one play out.
+
+## Optional: multiplayer join hand-off (`?game=<id>&seat=a|b`)
+
+The lobby/matchmaking/identity UI (who's online, challenge, accept) is
+meant to live entirely in the Hugo site, not here -- this page only
+accepts the hand-off once a challenge is accepted. The contract: on
+accept, the lobby builds one URL per browser, both sharing the same
+`game` id and the two real `playerA`/`playerB` user ids, differing only
+in `seat`:
+
+```
+?game=<uuid>&seat=a&playerA=<idA>&playerB=<idB>   -- the challenger's browser
+?game=<uuid>&seat=b&playerA=<idA>&playerB=<idB>   -- the accepter's browser
+```
+
+Seat "a" generates the map (same as a solo game, just forced to
+both-human and using the given id/real ids instead of a random id/pseudo
+ids) and is the one other clients join against. Seat "b" skips map
+generation entirely and instead fetches that exact game and rebuilds a
+live, playable copy of it (`web/js/engine.js`'s `newGameFromInitialRecord`
++ `tla.web_bridge.game_state_from_initial_record`) -- both sides end up
+playing the identical map/fleet, not two different ones that happen to
+share an id.
+
+Real two-human PvP works end to end from here: both seats write to the
+same `tla_events` stream and each absorbs the other's moves via Realtime
+(`web/js/game.js`'s `handleRemoteHalfTurn`/`handleRemoteFinal`), blocking
+local input whenever it isn't that seat's own turn. The two engines stay
+in lockstep without ever transmitting a move's *result* explicitly --
+`turn_manager.end_movement_phase()` has no randomness anywhere in it, so
+both clients calling it locally (their own move ending, or right after
+absorbing the other seat's) from agreed-upon ships/ports always land on
+identical phase/turn/production. Verified live across a full turn
+(both halves, including the production boundary) in two real browser
+tabs.
+
+**Two known reliability gaps, not yet addressed** (surfaced by a real
+transient network failure during testing, not code bugs in themselves):
+- No retry on a failed Supabase write -- a lost write permanently
+  strands the other seat waiting for a move that already happened. Worth
+  a retry-with-backoff before relying on this for anything but casual
+  play.
+- No catch-up/backfill for a client that subscribes to Realtime after
+  some half-turns already landed (e.g. a tab reload mid-game) --
+  Realtime only pushes *new* inserts from the moment of subscription
+  onward, so a reconnecting client waits forever for events already in
+  the past. Fixable by fetching any rows newer than the last-seen `id`
+  on (re)connect, same REST query `fetchInitialRecord` already uses.
+
+Also still open from slice 2: the RLS write policy lets any client
+insert as either seat -- tolerable only while `game_id` acts like an
+unguessable invite link.
 
 ## Things worth a product decision on the Hugo side (not blocking)
 

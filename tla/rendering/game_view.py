@@ -315,6 +315,7 @@ HELP_UNITS_GLYPH_COLOR = (200, 200, 200)
 # Cost, HP, Attack (= ShipStats.damage), ASW -- exactly the stats the user
 # asked this page to show, in this order.
 HELP_UNITS_COLUMNS = ("Cost", "HP", "Attack", "ASW")
+HELP_UNITS_NOTE_COLOR = (170, 170, 170)
 
 # Help overlay, page 0 -- plain reference text describing every control
 # actually wired up elsewhere in this file (on_key_press/on_mouse_press/
@@ -675,6 +676,9 @@ class GameView(arcade.View):
             [arcade.Text("", 0, 0, HELP_TEXT_COLOR, 13, anchor_x="center") for _ in HELP_UNITS_COLUMNS]
             for _ in ShipKind
         ]
+        self._help_units_note_text = arcade.Text(
+            "", 0, 0, HELP_UNITS_NOTE_COLOR, 12, multiline=True, width=int(HELP_PANEL_WIDTH - 2 * HELP_PANEL_PADDING)
+        )
 
     def on_show_view(self) -> None:
         self.window.background_color = arcade.color.BLACK
@@ -2432,6 +2436,19 @@ class GameView(arcade.View):
                 stat_text.x = (x0 + x1) / 2
                 stat_text.y = row_mid - 4
                 stat_text.draw()
+
+        # Read live off CombatConfig (not hardcoded), same reasoning as the
+        # stats table above -- stays correct under a dev config that
+        # overrides these.
+        combat = self.game_state.config.combat
+        self._help_units_note_text.text = (
+            f"Each carrier adds +{combat.ac_bonus_amount} to any friendly battle within "
+            f"{combat.ac_bonus_radius} hexes (no bonus against a submerged submarine).\n"
+            "ASW is the attack value used instead of Attack against a submerged submarine."
+        )
+        self._help_units_note_text.x = table_left
+        self._help_units_note_text.y = line_y - HELP_UNITS_ROW_HEIGHT * len(ShipKind) - 20
+        self._help_units_note_text.draw()
 
     def _draw_toasts(self) -> None:
         """Stacked, non-blocking notifications (spotted-ship or

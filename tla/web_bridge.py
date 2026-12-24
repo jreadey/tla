@@ -17,9 +17,28 @@ module just hands it something to draw.
 from __future__ import annotations
 
 from tla.board import Board
-from tla.config import Config
+from tla.config import (
+    AiConfig,
+    CombatConfig,
+    Config,
+    FleetConfig,
+    FowConfig,
+    MapConfig,
+    PortConfig,
+    ProductionConfig,
+    ShipStatsConfig,
+    SoundConfig,
+    TimerConfig,
+)
 from tla.fow import is_hidden, visible_hexes_for
-from tla.game_state import GameState, new_game
+from tla.game_state import (
+    BattleLogEntry,
+    GameState,
+    MoveLogEntry,
+    TurnStats,
+    new_game,
+    next_ship_id_after,
+)
 from tla.hexgrid import AxialCoord
 from tla.replay import (
     _battle_log_entry_dict,
@@ -31,7 +50,7 @@ from tla.replay import (
     half_turn_record,
     initial_record,
 )
-from tla.ship import Ship, ShipKind
+from tla.ship import Ship, ShipKind, ShipStats
 from tla.tile import PlayerId, Tile, TerrainType
 
 
@@ -180,6 +199,155 @@ def game_state_from_dict(config: Config, board_data: dict, ships_data: list[dict
 
     next_ship_id = {int(player): sid for player, sid in next_ship_id_data.items()}
     return GameState(config=config, board=board, ships=ships, next_ship_id=next_ship_id)
+
+
+def config_from_full_dict(data: dict) -> Config:
+    """Inverse of `tla.replay._config_dict`'s full dump -- rebuilds the
+    exact `Config` a game actually ran with. Deliberately not
+    `Config.from_dict`: that one applies override semantics (a small
+    partial dict layered onto fresh defaults, e.g. a JS build's own
+    DEFAULT_CONFIG) and can't round-trip `_config_dict`'s shape (its
+    `ship_stats`/`fleet` are nested under `stats`/`counts`, not the flat
+    per-kind maps `_apply_overrides` expects). Needed so a multiplayer-
+    joining seat reconstructs precisely what the host's game used --
+    including the host's own DEFAULT_CONFIG overrides -- not a second,
+    possibly-different copy derived from this seat's own defaults."""
+    ship_stats_cfg = ShipStatsConfig(
+        stats={ShipKind(name): ShipStats(**stats) for name, stats in data["ship_stats"]["stats"].items()}
+    )
+    fleet_cfg = FleetConfig(counts={ShipKind(name): count for name, count in data["fleet"]["counts"].items()})
+    production_data = dict(data["production"])
+    production_data["build_order"] = [ShipKind(name) for name in production_data["build_order"]]
+    return Config(
+        map=MapConfig(**data["map"]),
+        ports=PortConfig(**data["ports"]),
+        ship_stats=ship_stats_cfg,
+        fleet=fleet_cfg,
+        production=ProductionConfig(**production_data),
+        combat=CombatConfig(**data["combat"]),
+        fow=FowConfig(**data["fow"]),
+        ai=AiConfig(**data["ai"]),
+        sound=SoundConfig(**data["sound"]),
+        timer=TimerConfig(**data["timer"]),
+        # Round-tripped through JSON (Supabase's jsonb column) since this
+        # record was written, so these keys arrived back as strings, not
+        # the ints Config.player_kinds actually uses.
+        player_kinds={int(player): kind for player, kind in data["player_kinds"].items()},
+    )
+
+
+def game_state_from_initial_record(record: dict) -> GameState:
+    """Rebuilds a live, playable `GameState` from a game's `initial`
+    replay/Supabase record (see `tla.replay.initial_record`) -- what a
+    multiplayer-joining seat calls instead of `new_game`, so both sides
+    play on the exact same map and starting fleet the host generated,
+    not two independently-generated ones. Reuses `game_state_from_dict`
+    for the board/ships half of the work; `next_ship_id` isn't part of
+    the record at all (nothing's been produced yet at this point in any
+    game, so it's fully determined by the starting ships alone -- see
+    `tla.game_state.next_ship_id_after`), so it's derived fresh afterward
+    rather than threading a dummy value through `game_state_from_dict`."""
+    config = config_from_full_dict(record["config"])
+    game_state = game_state_from_dict(config, record["board"], record["ships"], {})
+    game_state.next_ship_id = next_ship_id_after(game_state.ships)
+    return game_state
+
+
+def apply_remote_record(game_state: GameState, record: dict) -> None:
+    """Absorbs a `half_turn`/`final` record describing a move the *other*
+    seat's own client already resolved on its own GameState, into this
+    (different Pyodide instance's) `game_state`, in place -- the real-PvP
+    counterpart to `game_state_from_initial_record` (which only ever runs
+    once, at game start). Neither side ever transmits or receives a move
+    or a battle result directly -- each client still resolves its own
+    seat's moves against its own live engine exactly as
+    `tla.rendering.game_view` does, and this only absorbs the end
+    *result* once the mover's client has already pushed it: ships, ports,
+    next_ship_id, and -- so the *other* seat's toasts/after-action-report/
+    sunk-crossbars/spotted-ship UI all work the same way they already do
+    for locally-resolved combat, since every one of them is just reading
+    these same `GameState` fields regardless of where they came from --
+    this half-turn's `turn_stats`/`battle_log`/`move_log` too.
+
+    Deliberately does not touch `turn_number`/`phase`/`current_player`,
+    or run production -- the caller (web/js/game.js) is responsible for
+    calling `turn_manager.end_movement_phase()` itself right after this,
+    for a `half_turn` record, the same real call the mover's own client
+    already made. Since that call is a pure function of `game_state`'s
+    own fields (board/ships/each player's port_production progress) with
+    no randomness anywhere in it, and this function has just brought
+    ships/ports into agreement with what the mover's call already saw,
+    calling it here independently is guaranteed to produce the identical
+    phase/turn_number/current_player and any newly-produced ships the
+    mover's own call did -- without this record (or any record) ever
+    needing to carry that result explicitly. A `final` record needs no
+    such call -- the game is simply over."""
+    ships: dict[int, Ship] = {}
+    for ship_data in record["ships"]:
+        ships[ship_data["id"]] = Ship(
+            id=ship_data["id"],
+            kind=ShipKind(ship_data["kind"]),
+            owner=ship_data["owner"],
+            position=AxialCoord(*ship_data["position"]),
+            current_hp=ship_data["hp"],
+            surfaced=ship_data["surfaced"],
+            movement_remaining=ship_data["movement_remaining"],
+        )
+    game_state.ships = ships
+
+    # Never moves backward -- a ship the other side's client just
+    # produced still has to be excluded from this side's own future
+    # allocations, whenever it next runs production itself.
+    synced_next = next_ship_id_after(ships)
+    for player, sid in synced_next.items():
+        game_state.next_ship_id[player] = max(game_state.next_ship_id.get(player, sid), sid)
+
+    for port_data in record["ports"]:
+        coord = AxialCoord(*port_data["coord"])
+        tile = game_state.board.tiles[coord]
+        tile.port_owner = port_data["port_owner"]
+        tile.port_controller = port_data["port_controller"]
+
+    game_state.turn_stats = {
+        int(player): TurnStats(
+            hp_dealt=stats["hp_dealt"],
+            hp_taken=stats["hp_taken"],
+            ships_lost=[ShipKind(name) for name in stats["ships_lost"]],
+        )
+        for player, stats in record["turn_stats"].items()
+    }
+    game_state.battle_log = [
+        BattleLogEntry(
+            attacker_id=e["attacker_id"],
+            attacker_kind=ShipKind(e["attacker_kind"]),
+            attacker_owner=e["attacker_owner"],
+            defender_id=e["defender_id"],
+            defender_kind=ShipKind(e["defender_kind"]),
+            defender_owner=e["defender_owner"],
+            battle_hex=AxialCoord(*e["battle_hex"]),
+            damage_to_defender=e["damage_to_defender"],
+            damage_to_attacker=e["damage_to_attacker"],
+            attacker_carrier_bonus=e["attacker_carrier_bonus"],
+            defender_carrier_bonus=e["defender_carrier_bonus"],
+            defender_hp_after=e["defender_hp_after"],
+            attacker_hp_after=e["attacker_hp_after"],
+            defender_sunk=e["defender_sunk"],
+            attacker_sunk=e["attacker_sunk"],
+        )
+        for e in record["battle_log"]
+    ]
+    game_state.move_log = [
+        MoveLogEntry(
+            ship_id=e["ship_id"],
+            kind=ShipKind(e["kind"]),
+            owner=e["owner"],
+            path=[AxialCoord(*p) for p in e["path"]],
+        )
+        for e in record["move_log"]
+    ]
+
+    if record["type"] == "final":
+        game_state.winner = record["winner"]
 
 
 # ---------------------------------------------------------------------

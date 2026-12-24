@@ -40,7 +40,8 @@ import {
   PLAYER_COLORS,
   rgb,
 } from "./colors.js";
-import { snapshot, configSnapshot, buildPath, shipAt, toPlainJs } from "./engine.js";
+import { snapshot, configSnapshot, buildPath, shipAt, toPlainJs, applyRemoteRecord } from "./engine.js";
+import { subscribeToGameEvents } from "./spectate.js";
 import {
   Scoreboard,
   StopwatchTimer,
@@ -100,10 +101,12 @@ function shipTooltipLines(ship, shipStatsCfg) {
 }
 
 // `game` is the already-built {gameState, turnManager, aiPolicy} (see
-// engine.js's newGame/newGameFromPayload) -- callers decide how the
-// initial GameState gets built (synchronously on this thread, or handed
-// off from a map-generation Web Worker) before handing it here; this
+// engine.js's newGame/newGameFromPayload/newGameFromInitialRecord) --
+// callers decide how the initial GameState gets built (synchronously on
+// this thread, handed off from a map-generation Web Worker, or rebuilt
+// from another seat's own initial record) before handing it here; this
 // function only ever drives an existing one.
+//
 // `supabaseSink`, if given (see web/js/supabase_sink.js, only
 // constructed by main.js when both a URL and an anon key are
 // configured), gets the same {initial, half_turn, final} records the
@@ -111,7 +114,28 @@ function shipTooltipLines(ship, shipStatsCfg) {
 // exact same tla.replay functions via tla.web_bridge's own wrappers, so
 // there's one record shape regardless of which of the three writers
 // (local JSONL, desktop->Supabase, web->Supabase) produced it.
-export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
+//
+// `mySeat` (1, 2, or null) is set only for a real multiplayer game (see
+// main.js's startMultiplayerHost/startMultiplayerJoin) -- the PlayerId
+// *this* browser actually controls. When set: normal input is blocked
+// whenever it isn't this seat's own turn (mirrors the existing AI-turn
+// block, same priority position in the input chain -- an overlay already
+// up stays dismissible, same reasoning as the AI case), and a Realtime
+// subscription absorbs the other seat's own half_turn/final records as
+// they land (see tla.web_bridge.apply_remote_record's own docstring for
+// why calling turnManager.end_movement_phase() right after absorbing one
+// independently reproduces the mover's exact phase/turn_number/
+// production with nothing about that result ever transmitted
+// explicitly). `writeInitialRecord` is false only for the joining seat
+// (seat "b"): it didn't generate this game, so it has no "initial" of
+// its own to push -- the host already pushed the one both sides share.
+export function startGame(
+  engine,
+  canvas,
+  statusEl,
+  game,
+  { supabaseSink = null, mySeat = null, writeInitialRecord = true } = {},
+) {
   const { gameState, turnManager, aiPolicy, seed } = game;
   let snap = snapshot(engine, gameState);
   const hexSize = snap.board.hex_pixel_size;
@@ -125,13 +149,19 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
   const aiPacingMs = cfg.ai.turn_pacing_seconds * 1000;
   const shipStatsCfg = cfg.ship_stats.stats; // {kind: {cost, hp, damage, asw}}
   const soundCfg = cfg.sound; // {enabled, volume}
+  const combatCfg = cfg.combat; // {ac_bonus_radius, ac_bonus_amount}
 
   // The seat whose vision fog of war shows -- normally current_player, but
   // if exactly one seat is human, always that seat's (even during the
   // AI's own turn), so a human watching an AI-vs-human game never gets a
   // "free look" through the AI's eyes. Mirrors the desktop's own
-  // _display_player.
+  // _display_player. In a real multiplayer game (mySeat set) both seats
+  // are "human" as far as playerKinds goes, so humanPlayerNum (whichever
+  // one Object.keys().find() happens to hit first) would otherwise
+  // always resolve to the same seat regardless of which one this browser
+  // actually is -- mySeat takes priority for exactly that reason.
   function displayPlayer() {
+    if (mySeat != null) return mySeat;
     return humanPlayerNum != null ? humanPlayerNum : snap.turn.current_player;
   }
 
@@ -175,8 +205,24 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
   // first (see GameView.on_draw's own comment on that).
   let finalRecordWritten = false;
 
-  if (supabaseSink) {
+  if (supabaseSink && writeInitialRecord) {
     supabaseSink.write(toPlainJs(engine.bridge.initial_replay_record(gameState, seed ?? null)));
+  }
+
+  // Only meaningful in a real multiplayer game (mySeat != null) -- true
+  // whenever it's the *other* seat's turn, so this client has nothing
+  // to do locally but wait.
+  function isRemoteTurnActive() {
+    // pendingTurnReport (handleRemoteHalfTurn's own deferred report, same
+    // as a local mover's own endMovementPhase) must always stay
+    // dismissible regardless of current_player -- current_player is
+    // deliberately still the *other* seat's at this exact point (the
+    // real transition is deferred until dismissal, see dismissTurnReport/
+    // reallyEndMovementPhase), unlike aiTurnIter (whose own equivalent
+    // check this mirrors), which is never simultaneously true alongside
+    // pendingTurnReport in solo/AI play -- this one genuinely can be.
+    if (pendingTurnReport || pendingSubContact) return false;
+    return mySeat != null && snap.turn.winner == null && snap.turn.current_player !== mySeat;
   }
 
   // Fog of war -- recomputed in refresh() (only when config.fow.enabled;
@@ -322,7 +368,7 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
     }
 
     if (helpOpen) {
-      drawHelpOverlay(ctx, canvas, helpPage, shipStatsCfg);
+      drawHelpOverlay(ctx, canvas, helpPage, shipStatsCfg, combatCfg);
     }
   }
 
@@ -352,6 +398,8 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
     let text = `Turn ${snap.turn.turn_number} -- ${label}'s move    [Drag a ship] Move    [Esc] Cancel move    [Enter] End Movement    [T] Toggle hovered submarine    [Q] Surrender    [H] Help`;
     if (aiTurnIter) {
       text = `Turn ${snap.turn.turn_number} -- ${label} (AI) is thinking...`;
+    } else if (isRemoteTurnActive()) {
+      text = `Turn ${snap.turn.turn_number} -- waiting for ${label}'s move...`;
     }
     statusEl.textContent = text;
   }
@@ -617,9 +665,52 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
     maybeStartAiTurn();
   }
 
+  // Multiplayer only: absorbs the *other* seat's own half_turn record
+  // (see tla.web_bridge.apply_remote_record's own docstring) and mirrors
+  // endMovementPhase()'s exact control flow from here -- a full-turn
+  // boundary (move_b) shows the same after-action report, deferring
+  // reallyEndMovementPhase() until this client's own user dismisses it,
+  // exactly as if they'd been the one who just moved.
+  function handleRemoteHalfTurn(record) {
+    applyRemoteRecord(engine, gameState, record);
+    refresh();
+    processNewBattleLogEntries(false);
+    if (record.phase === "move_b") {
+      const stats = {};
+      for (const [player, s] of Object.entries(snap.turn.turn_stats)) stats[player] = s;
+      pendingTurnReport = { turnNumber: snap.turn.turn_number, stats };
+      selectedPort = null;
+      redraw();
+      updateStatus();
+      return;
+    }
+    reallyEndMovementPhase();
+  }
+
+  // A win the *other* seat's move just produced -- ships/ports/winner
+  // only (see apply_remote_record), no end_movement_phase() call needed,
+  // the game is simply over. finalRecordWritten is set so refresh()'s
+  // own "push a final record" doesn't also redundantly push one from
+  // this side -- the mover's client already did.
+  function handleRemoteFinal(record) {
+    applyRemoteRecord(engine, gameState, record);
+    finalRecordWritten = true;
+    refresh();
+  }
+
   function maybeStartAiTurn() {
     if (snap.turn.winner != null) {
       timer.clear();
+      return;
+    }
+    if (isRemoteTurnActive()) {
+      // The *other* seat's own turn in a real multiplayer game -- both
+      // seats are "human" as far as playerKinds goes, so the plain
+      // "not ai" branch below would otherwise wrongly play this
+      // client's own your_turn chime and start its own thinking-timer
+      // for a turn that isn't its own at all.
+      timer.clear();
+      updateStatus();
       return;
     }
     if (playerKinds[snap.turn.current_player] !== "ai") {
@@ -646,11 +737,36 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
       return;
     }
     refresh();
+    processNewBattleLogEntries();
+  }
+
+  // Scans snap.turn.battle_log for entries since battleLogWatermark and
+  // reacts to them (attack sound/toast, sunk overlay+explosion+crossbar,
+  // under-attack pause) -- shared by stepAiTurn (one AI step at a time,
+  // so usually 0-1 new entries) and the multiplayer Realtime sync below
+  // (a whole absorbed half-turn's worth at once, no per-round pacing to
+  // key off since there's no local generator driving it the way the AI's
+  // own plan_movement is) -- same reaction either way, since both are
+  // just "new battle_log entries appeared since last time", regardless
+  // of whether local AI computation or a remote sync produced them.
+  // `relevantPlayer` is whoever should get the under-attack pause for
+  // their own ship -- humanPlayerNum for vs-AI (the one human watching),
+  // mySeat for real multiplayer (see displayPlayer's own note on why
+  // humanPlayerNum alone is wrong once both seats are "human").
+  // `blocking` is true for the AI-stepping path, where a sunk/under-
+  // attack overlay pausing the next step makes sense (there's natural
+  // per-round pacing to hang it off). The one-shot remote-sync path
+  // (a whole absorbed half-turn at once, no pacing to pause between)
+  // passes false: still toasts/sounds/crossbars/explosions for every
+  // entry, just never the blocking dialogs, so it can proceed straight
+  // to the after-action-report-or-transition decision right after.
+  function processNewBattleLogEntries(blocking = true) {
+    const relevantPlayer = mySeat ?? humanPlayerNum;
     const entries = snap.turn.battle_log.slice(battleLogWatermark);
     battleLogWatermark = snap.turn.battle_log.length;
     if (entries.length > 0) {
-      // Once per AI step that produced new battle_log entries, not once
-      // per entry -- same as the desktop's own "attack" sound trigger.
+      // Once per call that produced new battle_log entries, not once per
+      // entry -- same as the desktop's own "attack" sound trigger.
       playSound("attack", soundCfg);
     }
     let sunkEntry = null;
@@ -661,9 +777,16 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
           `${shipLabel(entry.attacker_kind, entry.attacker_id)} attacks ${shipLabel(entry.defender_kind, entry.defender_id)}!`,
         );
       }
-      if (entry.defender_sunk || entry.attacker_sunk) sunkEntry = entry;
+      if (entry.defender_sunk || entry.attacker_sunk) {
+        sunkEntry = entry;
+        const [hq, hr] = entry.battle_hex;
+        if (entry.defender_sunk) recordSunkHex(hq, hr, entry.defender_owner);
+        if (entry.attacker_sunk) recordSunkHex(hq, hr, entry.attacker_owner);
+        spawnExplosion(hq, hr);
+        playSound("sink", soundCfg);
+      }
     }
-    if (sunkEntry) {
+    if (sunkEntry && blocking) {
       const attackerInfo = { kind: sunkEntry.attacker_kind, id: sunkEntry.attacker_id };
       const defenderInfo = { kind: sunkEntry.defender_kind, id: sunkEntry.defender_id };
       sunkMessage = sunkMessageFor(
@@ -671,18 +794,17 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
         attackerInfo,
         defenderInfo,
       );
-      const [hq, hr] = sunkEntry.battle_hex;
-      if (sunkEntry.defender_sunk) recordSunkHex(hq, hr, sunkEntry.defender_owner);
-      if (sunkEntry.attacker_sunk) recordSunkHex(hq, hr, sunkEntry.attacker_owner);
-      spawnExplosion(hq, hr);
-      playSound("sink", soundCfg);
+      redraw();
+      return;
+    }
+    if (!blocking) {
       redraw();
       return;
     }
     for (const entry of entries) {
       if (
-        humanPlayerNum != null &&
-        entry.defender_owner === humanPlayerNum &&
+        relevantPlayer != null &&
+        entry.defender_owner === relevantPlayer &&
         !attackPausedShipIds.has(entry.defender_id)
       ) {
         attackPausedShipIds.add(entry.defender_id);
@@ -695,7 +817,7 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
   }
 
   function maybeOpenSurrenderConfirm() {
-    if (snap.turn.winner != null || anyBlockingOverlay() || aiTurnIter) return;
+    if (snap.turn.winner != null || anyBlockingOverlay() || aiTurnIter || isRemoteTurnActive()) return;
     if (playerKinds[snap.turn.current_player] !== "human") return;
     pendingSurrender = true;
     redraw();
@@ -774,7 +896,7 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
       redraw();
       return;
     }
-    if (aiTurnIter) return;
+    if (aiTurnIter || isRemoteTurnActive()) return;
     if (pendingTurnReport) {
       dismissTurnReport();
       return;
@@ -901,7 +1023,7 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
       }
       return;
     }
-    if (snap.turn.winner != null || aiTurnIter) return;
+    if (snap.turn.winner != null || aiTurnIter || isRemoteTurnActive()) return;
     if (pendingTurnReport) {
       dismissTurnReport();
       return;
@@ -934,7 +1056,7 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
     toasts.tick(dt);
     for (const explosion of explosions) explosion.remaining -= dt;
     explosions = explosions.filter((e) => e.remaining > 0);
-    if (timer.tick(dt, anyBlockingOverlay() || aiTurnIter != null)) {
+    if (timer.tick(dt, anyBlockingOverlay() || aiTurnIter != null || isRemoteTurnActive())) {
       if (drag) cancelDrag();
       selectedPort = null;
       endMovementPhase();
@@ -947,6 +1069,23 @@ export function startGame(engine, canvas, statusEl, game, supabaseSink = null) {
   updateFogOfWar();
   updateStatus();
   maybeStartAiTurn(); // mirrors the desktop's on_show_view -- also arms the timer for the first mover
+
+  // Real multiplayer only: hears the other seat's own writes the moment
+  // they land (Realtime, over a websocket -- not polling), and ignores
+  // its own writes echoing back (every subscriber hears every insert for
+  // the game_id, writer included -- see subscribeToGameEvents's own
+  // docstring) since this client already applied its own moves locally
+  // the instant it made them.
+  if (mySeat != null && supabaseSink) {
+    subscribeToGameEvents(supabaseSink.url, supabaseSink.anonKey, supabaseSink.gameId, (record) => {
+      if (record.type === "half_turn") {
+        if (record.player === mySeat) return; // my own move, already applied locally
+        handleRemoteHalfTurn(record);
+      } else if (record.type === "final") {
+        if (snap.turn.winner == null) handleRemoteFinal(record);
+      }
+    });
+  }
 
   // Debug hook -- lets devtools (or a test script) inspect live state and
   // convert hex<->screen coordinates without duplicating this module's

@@ -1,5 +1,6 @@
-import { bootEngine, newGameFromPayload } from "./engine.js";
+import { bootEngine, newGameFromPayload, newGameFromInitialRecord } from "./engine.js";
 import { startGame } from "./game.js";
+import { startSpectating, fetchInitialRecord } from "./spectate.js";
 import { SupabaseSink, pseudoUserId } from "./supabase_sink.js";
 
 const STATUS_EL = document.getElementById("status");
@@ -50,10 +51,12 @@ async function loadSupabaseConfig() {
   }
 }
 
-async function main() {
-  resizeCanvasToWindow();
-  window.addEventListener("resize", resizeCanvasToWindow);
+// Both-human config for a real PvP game -- DEFAULT_CONFIG's own
+// player_kinds defaults seat B to AI, right for solo play but wrong here.
+const MULTIPLAYER_CONFIG = { ...DEFAULT_CONFIG, player_kinds: { a: "human", b: "human" } };
 
+async function startSoloGame(supabaseConfig) {
+  const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
   const seed = Math.floor(Math.random() * 1_000_000);
   console.log(`Map seed: ${seed}`);
 
@@ -62,11 +65,7 @@ async function main() {
   // call new_game) runs independently of this thread's -- concurrently,
   // not blocking each other, rather than paying for Pyodide's startup
   // cost twice in sequence.
-  const [engine, payload, { SUPABASE_URL, SUPABASE_ANON_KEY }] = await Promise.all([
-    bootEngine(),
-    generateMapInWorker(DEFAULT_CONFIG, seed),
-    loadSupabaseConfig(),
-  ]);
+  const [engine, payload] = await Promise.all([bootEngine(), generateMapInWorker(DEFAULT_CONFIG, seed)]);
 
   const game = newGameFromPayload(engine, DEFAULT_CONFIG, payload);
   game.seed = seed;
@@ -80,7 +79,106 @@ async function main() {
           playerBUserId: pseudoUserId(DEFAULT_CONFIG.player_kinds?.b ?? "human"),
         })
       : null;
-  startGame(engine, CANVAS, STATUS_EL, game, supabaseSink);
+  if (supabaseSink) {
+    const shareUrl = `${location.origin}${location.pathname}?game=${supabaseSink.gameId}`;
+    console.log(`Spectate this game live at: ${shareUrl}`);
+  }
+  startGame(engine, CANVAS, STATUS_EL, game, { supabaseSink });
+}
+
+// The hand-off contract a Hugo-site lobby uses to launch a real PvP game
+// (see the design discussion this came out of -- lobby/matchmaking/
+// identity all live there, not here): on challenge-accept, it constructs
+// one URL per browser, both sharing the same `game` id and `playerA`/
+// `playerB` real user ids, differing only in `seat` -- which one *this*
+// browser controls. Whoever's seat is "a" generates the map and is the
+// one other clients join against (arbitrary but has to be someone, since
+// a map needs generating exactly once); seat "b" fetches that exact map/
+// fleet/config instead of generating its own (see
+// newGameFromInitialRecord) so both sides play the same game, not two
+// different ones that happen to share an id. Both seats write to the
+// same tla_events stream now (see game.js's own Realtime sync) -- each
+// just applies the *other* seat's own moves instead of computing them.
+async function startMultiplayerHost(gameId, playerAUserId, playerBUserId, supabaseConfig) {
+  const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
+  const seed = Math.floor(Math.random() * 1_000_000);
+  STATUS_EL.textContent = "Generating map...";
+  const [engine, payload] = await Promise.all([bootEngine(), generateMapInWorker(MULTIPLAYER_CONFIG, seed)]);
+
+  const game = newGameFromPayload(engine, MULTIPLAYER_CONFIG, payload);
+  game.seed = seed;
+  const supabaseSink = new SupabaseSink(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    gameId,
+    playerAUserId,
+    playerBUserId,
+  });
+  startGame(engine, CANVAS, STATUS_EL, game, { supabaseSink, mySeat: 1 });
+}
+
+// writeInitialRecord: false -- this seat didn't generate the game, it
+// has no "initial" of its own to push; the host already pushed the one
+// both sides share (see game.js's own startGame docstring).
+async function startMultiplayerJoin(gameId, playerAUserId, playerBUserId, supabaseConfig) {
+  const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
+  STATUS_EL.textContent = "Loading game...";
+  const [engine, record] = await Promise.all([
+    bootEngine(),
+    fetchInitialRecord(SUPABASE_URL, SUPABASE_ANON_KEY, gameId),
+  ]);
+
+  const game = newGameFromInitialRecord(engine, record);
+  game.seed = record.seed;
+  const supabaseSink = new SupabaseSink(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    gameId,
+    playerAUserId,
+    playerBUserId,
+  });
+  startGame(engine, CANVAS, STATUS_EL, game, { supabaseSink, mySeat: 2, writeInitialRecord: false });
+}
+
+async function main() {
+  resizeCanvasToWindow();
+  window.addEventListener("resize", resizeCanvasToWindow);
+
+  const supabaseConfig = await loadSupabaseConfig();
+  const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
+  const params = new URLSearchParams(location.search);
+  const gameId = params.get("game");
+  const seat = params.get("seat");
+
+  if (gameId && !seat) {
+    // ?game=<id> alone -- watch an in-progress game from another tab,
+    // live, via its Supabase replay-sync stream, instead of generating a
+    // new one (see spectate.js).
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      throw new Error("Spectating needs Supabase configured on this deployment (see supabase_config.js)");
+    }
+    await startSpectating(CANVAS, STATUS_EL, { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, gameId });
+    return;
+  }
+
+  if (gameId && seat) {
+    // ?game=<id>&seat=a|b&playerA=<id>&playerB=<id> -- the multiplayer
+    // hand-off contract, see startMultiplayerHost/startMultiplayerJoin.
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      throw new Error("Multiplayer needs Supabase configured on this deployment (see supabase_config.js)");
+    }
+    const playerAUserId = params.get("playerA");
+    const playerBUserId = params.get("playerB");
+    if (!playerAUserId || !playerBUserId) {
+      throw new Error("Multiplayer needs playerA and playerB in the URL");
+    }
+    if (seat === "a") {
+      await startMultiplayerHost(gameId, playerAUserId, playerBUserId, supabaseConfig);
+    } else if (seat === "b") {
+      await startMultiplayerJoin(gameId, playerAUserId, playerBUserId, supabaseConfig);
+    } else {
+      throw new Error(`seat must be "a" or "b", got ${JSON.stringify(seat)}`);
+    }
+    return;
+  }
+
+  await startSoloGame(supabaseConfig);
 }
 
 main().catch((err) => {

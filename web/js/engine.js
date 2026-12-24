@@ -14,7 +14,11 @@ export async function bootEngine({ zipUrl = "./dist/tla_engine.zip" } = {}) {
   const pyodide = await loadPyodide({ indexURL: PYODIDE_CDN_BASE });
   await pyodide.loadPackage("numpy");
 
-  const response = await fetch(zipUrl);
+  // no-cache (revalidate, not no-store) since this is rebuilt often
+  // during development (see web/build_engine.py) -- a plain fetch() can
+  // otherwise silently serve a stale disk-cached copy even past a hard
+  // reload, which has bitten real testing sessions more than once.
+  const response = await fetch(zipUrl, { cache: "no-cache" });
   if (!response.ok) {
     throw new Error(`failed to fetch ${zipUrl}: ${response.status}`);
   }
@@ -84,6 +88,35 @@ export function newGameFromPayload(engine, configData, payload) {
   shipsPy.destroy();
   nextIdPy.destroy();
   return finishNewGame(engine, gameState);
+}
+
+// record: a game's `initial` row payload, exactly as read back from
+// Supabase (see web/js/spectate.js's fetchInitialRecord) -- used by a
+// multiplayer-joining seat instead of newGame/newGameFromPayload, so it
+// plays on the exact map/fleet/config the host generated rather than a
+// second, possibly-different one of its own. Rebuilds via
+// tla.web_bridge.game_state_from_initial_record, which also derives
+// next_ship_id itself (not part of the record -- see that function's own
+// docstring), so there's no separate payload for it here the way
+// newGameFromPayload needs.
+export function newGameFromInitialRecord(engine, record) {
+  const recordPy = engine.pyodide.toPy(record);
+  const gameState = engine.bridge.game_state_from_initial_record(recordPy);
+  recordPy.destroy();
+  return finishNewGame(engine, gameState);
+}
+
+// Absorbs a half_turn/final record describing a move the *other* seat's
+// own client already resolved, into this live gameState, in place -- see
+// tla.web_bridge.apply_remote_record's own docstring for why calling
+// turnManager.end_movement_phase() right after this (for a half_turn
+// record only -- a final one needs no further call) independently
+// reproduces the mover's own phase/turn_number/production, with nothing
+// about that result ever transmitted explicitly.
+export function applyRemoteRecord(engine, gameState, record) {
+  const recordPy = engine.pyodide.toPy(record);
+  engine.bridge.apply_remote_record(gameState, recordPy);
+  recordPy.destroy();
 }
 
 // {player_kinds: {1: "human"|"ai", 2: ...}, ai: {turn_pacing_seconds, ...},

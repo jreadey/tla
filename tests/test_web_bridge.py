@@ -7,10 +7,13 @@ from tla.ship import ShipKind
 from tla.tile import PLAYER_A, PLAYER_B
 from tla.replay import final_record, half_turn_record, initial_record
 from tla.web_bridge import (
+    apply_remote_record,
     board_dict,
     config_dict,
+    config_from_full_dict,
     final_replay_record,
     game_state_from_dict,
+    game_state_from_initial_record,
     half_turn_replay_record,
     hidden_ship_ids_dict,
     initial_replay_record,
@@ -187,6 +190,151 @@ def test_game_state_from_dict_result_is_actually_playable():
     ship = next(iter(game_state.ships.values()))
     reachable = reachable_hexes(ship, game_state)
     assert len(reachable) > 0
+
+
+def test_config_from_full_dict_round_trips_config_dict_through_json():
+    """`config_dict` is `_config_dict`'s same full dump -- `config_from_
+    full_dict` is its inverse, not `Config.from_dict`'s override
+    semantics (see that function's own docstring). Round-tripped through
+    json.dumps/loads too, same as a real Supabase jsonb column would."""
+    game_state = _small_game()
+    data = json.loads(json.dumps(config_dict(game_state)))
+    assert config_from_full_dict(data) == game_state.config
+
+
+def test_game_state_from_initial_record_round_trips_through_json():
+    game_state = _small_game()
+    record = json.loads(json.dumps(initial_replay_record(game_state, seed=3)))
+    rebuilt = game_state_from_initial_record(record)
+
+    assert rebuilt.config == game_state.config
+    assert rebuilt.board.width == game_state.board.width
+    assert rebuilt.board.height == game_state.board.height
+    assert set(rebuilt.board.tiles) == set(game_state.board.tiles)
+    for coord, tile in game_state.board.tiles.items():
+        rebuilt_tile = rebuilt.board.tiles[coord]
+        assert rebuilt_tile.terrain == tile.terrain
+        assert rebuilt_tile.is_port == tile.is_port
+        assert rebuilt_tile.port_owner == tile.port_owner
+
+    assert set(rebuilt.ships) == set(game_state.ships)
+    for ship_id, ship in game_state.ships.items():
+        rebuilt_ship = rebuilt.ships[ship_id]
+        assert rebuilt_ship.kind == ship.kind
+        assert rebuilt_ship.owner == ship.owner
+        assert rebuilt_ship.position == ship.position
+        assert rebuilt_ship.current_hp == ship.current_hp
+        assert rebuilt_ship.surfaced == ship.surfaced
+        assert rebuilt_ship.movement_remaining == ship.movement_remaining
+
+    assert rebuilt.next_ship_id == game_state.next_ship_id
+    assert rebuilt.current_player == game_state.current_player
+    assert rebuilt.phase == game_state.phase
+    assert rebuilt.turn_number == 1
+    assert rebuilt.winner is None
+
+
+def test_game_state_from_initial_record_result_is_actually_playable():
+    """Not just structurally equal -- a real movement call must work on
+    the reconstructed GameState, same proof test_game_state_from_dict_
+    result_is_actually_playable makes for the Worker-handoff path."""
+    game_state = _small_game()
+    record = json.loads(json.dumps(initial_replay_record(game_state, seed=3)))
+    rebuilt = game_state_from_initial_record(record)
+
+    from tla.movement import reachable_hexes
+
+    ship = next(iter(rebuilt.ships.values()))
+    reachable = reachable_hexes(ship, rebuilt)
+    assert len(reachable) > 0
+
+
+def test_apply_remote_record_keeps_two_independent_game_states_in_lockstep():
+    """The actual correctness claim real multiplayer rests on: a `half_
+    turn` record carries no turn_number/phase/current_player/production
+    result at all (see apply_remote_record's own docstring) -- two
+    independently-running engines given the same ships/ports and then
+    each calling TurnManager.end_movement_phase() themselves must land
+    on identical state regardless, including whatever production just
+    ran, purely because that call has no randomness in it anywhere. Also
+    resolves a real battle, so battle_log/turn_stats -- what the other
+    seat's toasts/after-action-report/sunk-crossbars actually read --
+    sync correctly too, not just the ships/ports game state itself."""
+    from tla.battle import resolve_round
+    from tla.movement import move_ship, reachable_hexes
+    from tla.turn_manager import TurnManager
+
+    host = _small_game()
+    record = json.loads(json.dumps(initial_replay_record(host, seed=5)))
+    remote = game_state_from_initial_record(record)
+
+    # The host's own client: a real move, exactly as a human dragging a
+    # ship would trigger, then the half_turn record gets built *before*
+    # end_movement_phase advances phase/current_player (see game.js's own
+    # endMovementPhase, which this mirrors) -- then the call itself.
+    ship = next(iter(host.ships.values()))
+    destination = next(iter(reachable_hexes(ship, host)))
+    move_ship(ship, destination, host)
+
+    # A real battle round, same as a human dragging onto an enemy ship --
+    # appends to battle_log/turn_stats, exactly what this test is for.
+    attacker = next(s for s in host.ships.values() if s.owner == PLAYER_A)
+    defender = next(s for s in host.ships.values() if s.owner == PLAYER_B)
+    resolve_round(attacker, defender, host)
+
+    half_turn = json.loads(json.dumps(half_turn_replay_record(host)))
+    TurnManager(host).end_movement_phase()
+
+    # The remote seat's own client: absorb that record, then make the
+    # exact same real engine call the host's own client already did --
+    # never told what it produced, if anything.
+    apply_remote_record(remote, half_turn)
+    TurnManager(remote).end_movement_phase()
+
+    assert remote.turn_number == host.turn_number
+    assert remote.phase == host.phase
+    assert remote.current_player == host.current_player
+    assert set(remote.ships) == set(host.ships)
+    for ship_id, host_ship in host.ships.items():
+        remote_ship = remote.ships[ship_id]
+        assert remote_ship.kind == host_ship.kind
+        assert remote_ship.owner == host_ship.owner
+        assert remote_ship.position == host_ship.position
+        assert remote_ship.current_hp == host_ship.current_hp
+        assert remote_ship.movement_remaining == host_ship.movement_remaining
+    assert remote.next_ship_id == host.next_ship_id
+    for coord, tile in host.board.tiles.items():
+        if tile.is_port:
+            assert remote.board.tiles[coord].port_owner == tile.port_owner
+            assert remote.board.tiles[coord].port_controller == tile.port_controller
+
+    # turn_stats/battle_log/move_log were cleared by end_movement_phase's
+    # own transition (half-turn lifecycle, see BattleLogEntry's own
+    # docstring) on both `host` and `remote` by this point -- check the
+    # pre-transition sync actually populated them (not just left them at
+    # their fresh-GameState defaults) via a second, pre-transition remote
+    # built straight from the same half_turn dict.
+    remote2 = game_state_from_initial_record(record)
+    apply_remote_record(remote2, half_turn)
+    assert remote2.turn_stats[PLAYER_A].hp_dealt == half_turn["turn_stats"]["1"]["hp_dealt"] > 0
+    assert remote2.turn_stats[PLAYER_B].hp_taken == half_turn["turn_stats"]["1"]["hp_dealt"]
+    assert len(remote2.battle_log) == 1
+    assert remote2.battle_log[0].attacker_id == attacker.id
+    assert remote2.battle_log[0].defender_id == defender.id
+    assert len(remote2.move_log) == len(half_turn["move_log"]) > 0
+
+
+def test_apply_remote_record_sets_winner_from_a_final_record():
+    host = _small_game()
+    host.winner = PLAYER_A
+    record = json.loads(json.dumps(final_replay_record(host)))
+
+    remote_record = json.loads(json.dumps(initial_replay_record(host, seed=1)))
+    remote = game_state_from_initial_record(remote_record)
+    assert remote.winner is None
+
+    apply_remote_record(remote, record)
+    assert remote.winner == PLAYER_A
 
 
 def test_initial_replay_record_matches_the_desktop_shape():
