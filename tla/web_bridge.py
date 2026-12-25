@@ -40,6 +40,7 @@ from tla.game_state import (
     next_ship_id_after,
 )
 from tla.hexgrid import AxialCoord
+from tla.mapgen import resolve_seed
 from tla.replay import (
     _battle_log_entry_dict,
     _config_dict,
@@ -131,7 +132,7 @@ def hidden_ship_ids_dict(game_state: GameState, player: PlayerId) -> list[int]:
     return [ship.id for ship in game_state.ships.values() if is_hidden(player, ship, visible)]
 
 
-def new_game_payload(config: Config, seed: int) -> dict:
+def new_game_payload(config: Config, seed: int | None) -> dict:
     """Runs `new_game` (map generation included) and immediately
     serializes the result to the same JSON-safe shape `board_dict`/
     `ships_dict` produce, plus `next_ship_id` -- everything
@@ -141,12 +142,21 @@ def new_game_payload(config: Config, seed: int) -> dict:
     slow part of starting a game, and running it here, off the main
     thread, is the whole point -- the worker never needs to drive the
     rest of the game, so it has no reason to hold onto the live
-    `GameState` this builds."""
-    game_state = new_game(config, seed)
+    `GameState` this builds.
+
+    `seed=None` resolves one here (see `tla.mapgen.resolve_seed` --
+    preferring a precomputed, known-playable seed for this exact config,
+    see `tla.seed_pools`, over a plain random one when a pool exists) so
+    the chosen value can be reported back in the payload -- the caller
+    didn't pick it, but still needs to know which seed this game
+    actually is, same as it would if it had."""
+    resolved_seed = resolve_seed(config.map, config.ports, seed)
+    game_state = new_game(config, resolved_seed)
     return {
         "board": board_dict(game_state),
         "ships": ships_dict(game_state),
         "next_ship_id": {str(player): sid for player, sid in game_state.next_ship_id.items()},
+        "seed": resolved_seed,
     }
 
 

@@ -57,18 +57,22 @@ const MULTIPLAYER_CONFIG = { ...DEFAULT_CONFIG, player_kinds: { a: "human", b: "
 
 async function startSoloGame(supabaseConfig) {
   const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
-  const seed = Math.floor(Math.random() * 1_000_000);
-  console.log(`Map seed: ${seed}`);
 
   STATUS_EL.textContent = "Generating map...";
+  // seed: null -- lets the Python side resolve one (tla.mapgen.
+  // resolve_seed), preferring a precomputed, known-playable seed for
+  // this exact map/port profile (tla.seed_pools) over a plain random
+  // one when a pool exists -- skips generate_map's own retry search
+  // entirely, which is most of why a fresh game can take a few seconds.
   // The worker's own Pyodide boot (it needs the engine loaded too, to
   // call new_game) runs independently of this thread's -- concurrently,
   // not blocking each other, rather than paying for Pyodide's startup
   // cost twice in sequence.
-  const [engine, payload] = await Promise.all([bootEngine(), generateMapInWorker(DEFAULT_CONFIG, seed)]);
+  const [engine, payload] = await Promise.all([bootEngine(), generateMapInWorker(DEFAULT_CONFIG, null)]);
+  console.log(`Map seed: ${payload.seed}`);
 
   const game = newGameFromPayload(engine, DEFAULT_CONFIG, payload);
-  game.seed = seed;
+  game.seed = payload.seed;
   // DEFAULT_CONFIG.player_kinds only lists overrides (Config's own
   // default is "human" for a side it omits) -- same fallback Config.
   // from_dict's _apply_overrides applies on the Python side.
@@ -101,12 +105,12 @@ async function startSoloGame(supabaseConfig) {
 // just applies the *other* seat's own moves instead of computing them.
 async function startMultiplayerHost(gameId, playerAUserId, playerBUserId, supabaseConfig) {
   const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
-  const seed = Math.floor(Math.random() * 1_000_000);
   STATUS_EL.textContent = "Generating map...";
-  const [engine, payload] = await Promise.all([bootEngine(), generateMapInWorker(MULTIPLAYER_CONFIG, seed)]);
+  // seed: null -- see startSoloGame's own comment on why.
+  const [engine, payload] = await Promise.all([bootEngine(), generateMapInWorker(MULTIPLAYER_CONFIG, null)]);
 
   const game = newGameFromPayload(engine, MULTIPLAYER_CONFIG, payload);
-  game.seed = seed;
+  game.seed = payload.seed;
   const supabaseSink = new SupabaseSink(SUPABASE_URL, SUPABASE_ANON_KEY, {
     gameId,
     playerAUserId,

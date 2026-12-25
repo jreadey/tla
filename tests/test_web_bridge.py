@@ -139,6 +139,20 @@ def test_new_game_payload_is_json_safe_and_matches_a_direct_new_game():
     assert payload["board"] == board_dict(direct)
     assert payload["ships"] == ships_dict(direct)
     assert payload["next_ship_id"] == {str(p): sid for p, sid in direct.next_ship_id.items()}
+    assert payload["seed"] == 1
+
+
+def test_new_game_payload_resolves_and_reports_a_seed_when_none_is_given():
+    """The web build passes seed=None so a precomputed pool (see tla.
+    seed_pools) can apply -- it still needs to know which seed it got,
+    to report/replay it, the same way it would if it had picked one
+    itself."""
+    config = _small_config()
+    payload = new_game_payload(config, seed=None)
+    assert isinstance(payload["seed"], int)
+    # Reproducible: the resolved seed, used directly, gives the same game.
+    direct = new_game(config, seed=payload["seed"])
+    assert payload["board"] == board_dict(direct)
 
 
 def test_game_state_from_dict_round_trips_new_game_payload():

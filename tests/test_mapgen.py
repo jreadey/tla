@@ -8,6 +8,7 @@ from tla.config import Config, MapConfig, PortConfig
 from tla.hexgrid import AxialCoord, axial_to_offset, axial_to_pixel, distance, neighbors, offset_to_axial
 from tla.mapgen import (
     _derive_seed,
+    _generate_map_once,
     _map_is_playable,
     _multi_source_sea_distance,
     _ports_have_sea_room,
@@ -20,7 +21,9 @@ from tla.mapgen import (
     has_wide_enough_sea_passage,
     largest_sea_component,
     prune_coastline_excursions,
+    resolve_seed,
 )
+from tla.seed_pools import profile_key
 from tla.tile import PLAYER_A, PLAYER_B, Tile, TerrainType
 
 
@@ -49,6 +52,90 @@ def test_generation_is_deterministic_given_seed():
     }
     assert board1.ports_for(PLAYER_A) == board2.ports_for(PLAYER_A)
     assert board1.ports_for(PLAYER_B) == board2.ports_for(PLAYER_B)
+
+
+def test_resolve_seed_prefers_an_explicit_seed():
+    map_config, port_config = _small_configs(seed_map_seed=5)
+    assert resolve_seed(map_config, port_config, 7) == 7
+
+
+def test_resolve_seed_falls_back_to_map_configs_own_seed():
+    map_config, port_config = _small_configs(seed_map_seed=5)
+    assert resolve_seed(map_config, port_config, None) == 5
+
+
+def test_resolve_seed_uses_a_pooled_seed_when_one_exists_for_this_profile():
+    map_config, port_config = _small_configs()
+    key = profile_key(map_config, port_config)
+    with patch("tla.mapgen.SEED_POOLS", {key: [42]}):
+        assert resolve_seed(map_config, port_config, None) == 42
+
+
+def test_resolve_seed_falls_back_to_random_with_no_matching_pool():
+    map_config, port_config = _small_configs()
+    with patch("tla.mapgen.SEED_POOLS", {}), patch("tla.mapgen.random.randrange", return_value=123):
+        assert resolve_seed(map_config, port_config, None) == 123
+
+
+def test_a_pooled_seed_needs_no_retries_to_pass():
+    """The actual point of precomputing: generate_map(seed=pooled_seed)
+    must find a playable map on attempt 0 -- not just eventually succeed
+    via its own retry loop, which would defeat the whole optimization.
+    Finds one real such seed by brute force (same check
+    scripts/precompute_seeds.py uses) rather than hardcoding a fragile
+    specific value."""
+    map_config, port_config = _small_configs()
+    pooled_seed = next(
+        candidate
+        for candidate in range(50)
+        if _map_is_playable(
+            _generate_map_once(map_config, port_config, _derive_seed(candidate, 0)), map_config, port_config
+        )
+    )
+    key = profile_key(map_config, port_config)
+    with patch("tla.mapgen.SEED_POOLS", {key: [pooled_seed]}):
+        resolved = resolve_seed(map_config, port_config, None)
+    assert resolved == pooled_seed
+    board = _generate_map_once(map_config, port_config, _derive_seed(resolved, 0))
+    assert _map_is_playable(board, map_config, port_config)
+    assert generate_map(map_config, port_config, seed=resolved).tiles == board.tiles
+
+
+def test_profile_key_is_the_same_for_equal_configs():
+    a_map, a_port = _small_configs()
+    b_map, b_port = _small_configs()
+    assert profile_key(a_map, a_port) == profile_key(b_map, b_port)
+
+
+def test_profile_key_differs_when_a_relevant_field_changes():
+    map_config, port_config = _small_configs()
+    other_map = dataclasses.replace(map_config, noise_scale=map_config.noise_scale + 1)
+    assert profile_key(map_config, port_config) != profile_key(other_map, port_config)
+
+
+def test_profile_key_ignores_seed_and_max_generation_attempts():
+    map_config, port_config = _small_configs()
+    other_map = dataclasses.replace(map_config, seed=12345, max_generation_attempts=1)
+    assert profile_key(map_config, port_config) == profile_key(other_map, port_config)
+
+
+def test_profile_key_is_stable_whether_a_float_field_arrives_as_a_python_int_or_float():
+    """A real bug, caught live: the web build hands Config.from_dict a
+    plain Python value for each field (via Pyodide's JS->Python
+    conversion), and a JS number with no fractional part (e.g. `6.0`,
+    since JS has only one number type) converts to a real Python
+    `int(6)`, not `float(6.0)` -- even though a native-Python caller
+    passing the literal `6.0` gets a real float. `json.dumps` treats `6`
+    and `6.0` as different values, so an ungaurded profile_key would
+    silently compute two different keys for "the same" config depending
+    only on which side of that boundary built it -- exactly what made a
+    precomputed pool (built with real float literals) invisible to every
+    lookup from inside the browser (where noise_scale arrived as `int`)."""
+    map_config, port_config = _small_configs()
+    int_valued_map = dataclasses.replace(map_config, noise_scale=int(map_config.noise_scale))
+    assert isinstance(map_config.noise_scale, float)
+    assert isinstance(int_valued_map.noise_scale, int)
+    assert profile_key(map_config, port_config) == profile_key(int_valued_map, port_config)
 
 
 def test_different_seeds_can_produce_different_maps():

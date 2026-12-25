@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import random
 import warnings
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +18,7 @@ warnings.filterwarnings("ignore", message="FFmpeg release version not found.*", 
 
 from tla.config import Config, FleetConfig
 from tla.game_state import new_game
+from tla.mapgen import resolve_seed
 from tla.rendering.app import compute_default_map_size, run
 from tla.ship import ShipKind
 from tla.supabase_sink import SupabaseSink, pseudo_user_id
@@ -171,9 +171,11 @@ def main() -> None:
             updates["noise_scale"] = width * 0.15
         config = replace(config, map=replace(config.map, **updates))
 
-    seed = args.seed if args.seed is not None else config.map.seed
-    if seed is None:
-        seed = random.randrange(1_000_000)
+    # resolve_seed covers --seed, config.map.seed, and (new) a precomputed
+    # known-playable seed for this exact map/port profile if one exists
+    # (see tla.seed_pools) -- skips generate_map's own retry search
+    # entirely when it applies, same reproducibility either way.
+    seed = resolve_seed(config.map, config.ports, args.seed)
     print(f"Map seed: {seed} (pass --seed {seed} to reproduce this map)")
     print(f"Map size: {config.map.width}x{config.map.height} hexes (fit to your screen)")
 

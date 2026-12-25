@@ -25,7 +25,36 @@ from tla.hexgrid import (
     offset_to_axial,
     pixel_to_axial,
 )
+from tla.seed_pools import SEED_POOLS, profile_key
 from tla.tile import PLAYER_A, PLAYER_B, Tile, TerrainType
+
+
+def resolve_seed(map_config: MapConfig, port_config: PortConfig, seed: int | None) -> int:
+    """Turns a possibly-None seed into a concrete one -- `seed` itself if
+    given, else `map_config.seed` if that's pinned, else a seed from the
+    precomputed pool for this exact (map_config, port_config) profile
+    (see tla.seed_pools) if one exists, else a plain random choice.
+
+    A pooled seed is chosen so that generate_map's very first attempt
+    already passes _map_is_playable -- using one is not a separate code
+    path, just an ordinary generate_map(seed=...) call that happens to
+    need no retries, so this changes nothing about generate_map's own
+    contract or reproducibility: the returned seed, passed to generate_map
+    again later (same config), always reproduces the identical map,
+    pooled or not.
+
+    Broken out from generate_map's own former inline fallback so a caller
+    that wants to know *which* seed will be used before generation runs
+    (the web build, to report/replay it -- see tla.web_bridge.new_game_
+    payload) can resolve it first and pass the result straight through."""
+    if seed is not None:
+        return seed
+    if map_config.seed is not None:
+        return map_config.seed
+    pool = SEED_POOLS.get(profile_key(map_config, port_config))
+    if pool:
+        return random.choice(pool)
+    return random.randrange(1_000_000)
 
 
 def generate_map(
@@ -51,9 +80,7 @@ def generate_map(
     straight rejections -- the same "give up and tell the caller to
     adjust config" contract `_place_ports` already uses for too few
     coastal tiles."""
-    if seed is None:
-        seed = map_config.seed if map_config.seed is not None else random.randrange(1_000_000)
-    base_seed = seed
+    base_seed = resolve_seed(map_config, port_config, seed)
     for attempt in range(map_config.max_generation_attempts):
         board = _generate_map_once(map_config, port_config, _derive_seed(base_seed, attempt))
         if _map_is_playable(board, map_config, port_config):
