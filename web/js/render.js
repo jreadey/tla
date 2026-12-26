@@ -30,12 +30,26 @@ import { drawShipGlyph } from "./ship_glyphs.js";
 // stays a faithful, flip-free 1:1 port of tla/hexgrid.py).
 export function createCamera(canvas, tiles, hexSize) {
   const [minX, minY, maxX, maxY] = boardPixelBounds(tiles, hexSize);
-  const fitScale = Math.min(canvas.width / (maxX - minX), canvas.height / (maxY - minY));
-  let scale = fitScale;
-  let centerX = (minX + maxX) / 2;
-  let centerY = (minY + maxY) / 2;
-  const MIN_SCALE = fitScale * 0.4;
-  const MAX_SCALE = fitScale * 6;
+  const boardCenterX = (minX + maxX) / 2;
+  const boardCenterY = (minY + maxY) / 2;
+
+  // "The whole map fits the window" -- Math.min of the two axis ratios,
+  // since the tighter one is what keeps the other axis from overflowing.
+  // Recomputed from *live* canvas dimensions (not captured once), so a
+  // resize/orientation change can refit to the new size -- see refit().
+  function fitScale() {
+    return Math.min(canvas.width / (maxX - minX), canvas.height / (maxY - minY));
+  }
+
+  let scale = fitScale();
+  let centerX = boardCenterX;
+  let centerY = boardCenterY;
+  // The zoom-out floor: past fitScale there's nothing left to reveal,
+  // only blank space beyond the map's own edges. MAX_SCALE is pinned to
+  // the *initial* fit rather than recomputed, so zooming back out always
+  // returns to the same familiar maximum regardless of any later resize.
+  const MIN_SCALE = fitScale();
+  const MAX_SCALE = fitScale() * 6;
 
   const camera = {
     get scale() {
@@ -52,8 +66,12 @@ export function createCamera(canvas, tiles, hexSize) {
     },
     // Screen-space drag by (dx, dy) pixels -- "grab and drag" feel: the
     // world point under the cursor before the drag stays under the cursor
-    // after it.
+    // after it. A no-op at (or past) the zoom-out floor -- the whole map
+    // is already on screen then, so there's nothing for panning to
+    // reveal; dragging there would just push the map off-center with
+    // blank space on one side instead.
     pan(dx, dy) {
+      if (scale <= fitScale()) return;
       centerX -= dx / scale;
       centerY += dy / scale;
     },
@@ -61,9 +79,34 @@ export function createCamera(canvas, tiles, hexSize) {
     // on screen -- mirrors the desktop app's _zoom_toward_screen_point.
     zoomAt(sx, sy, factor) {
       const [wx, wy] = camera.screenToWorld(sx, sy);
-      scale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale * factor));
+      const newScale = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale * factor));
+      if (newScale <= MIN_SCALE) {
+        // Landed on (or past) the zoom-out floor -- the whole map fits
+        // on screen now, so re-center on the board exactly like refit(),
+        // regardless of where (sx, sy) was pinned. Without this, zooming
+        // out from a panned-off-center view would clamp the scale but
+        // keep the pinned-point center, leaving the view stuck off-
+        // center with no way back (pan() itself refuses to move anything
+        // once at this same floor).
+        scale = MIN_SCALE;
+        centerX = boardCenterX;
+        centerY = boardCenterY;
+        return;
+      }
+      scale = newScale;
       centerX = wx - (sx - canvas.width / 2) / scale;
       centerY = wy + (sy - canvas.height / 2) / scale;
+    },
+    // "Scale hexes to window" experiment (see main.js's SCALE_TO_WINDOW):
+    // snaps back to exactly fitScale()/board-centered, reading *current*
+    // canvas dimensions -- call on resize to make the map always fill
+    // whatever window it's in, instead of a fixed on-screen hex size the
+    // player pans/zooms around. Harmless to call even when that mode is
+    // off; nothing calls it unless main.js's flag enables it.
+    refit() {
+      scale = fitScale();
+      centerX = boardCenterX;
+      centerY = boardCenterY;
     },
   };
   return camera;

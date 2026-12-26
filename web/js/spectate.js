@@ -74,9 +74,14 @@ function portsFromBoard(board) {
     .map((t) => ({ q: t.coord[0], r: t.coord[1], display_owner: t.port_owner }));
 }
 
-const PLAYER_LABELS = { 1: "Player A", 2: "Player B" };
+const DEFAULT_PLAYER_LABELS = { 1: "Player A", 2: "Player B" };
 
-export async function startSpectating(canvas, statusEl, { url, anonKey, gameId }) {
+// `playerNames`, when given (see main.js's own playerAName/playerBName
+// URL params -- the same cosmetic, lobby-supplied handles game.js uses),
+// replaces the generic labels here too, so a spectate link shows real
+// names in its status-bar text the same way the players' own game does.
+export async function startSpectating(canvas, statusEl, { url, anonKey, gameId, playerNames }) {
+  const labels = playerNames ?? DEFAULT_PLAYER_LABELS;
   const ctx = canvas.getContext("2d");
   statusEl.textContent = `Loading game ${gameId}...`;
 
@@ -103,10 +108,10 @@ export async function startSpectating(canvas, statusEl, { url, anonKey, gameId }
       redraw();
     }
     if (record.type === "final") {
-      const label = record.winner != null ? (PLAYER_LABELS[record.winner] ?? record.winner) : null;
+      const label = record.winner != null ? (labels[record.winner] ?? record.winner) : null;
       statusEl.textContent = label ? `${label} wins! (Turn ${record.turn_number})` : `Game over (Turn ${record.turn_number})`;
     } else if (record.type === "half_turn") {
-      const label = PLAYER_LABELS[record.player] ?? record.player;
+      const label = labels[record.player] ?? record.player;
       statusEl.textContent = `Turn ${record.turn_number} -- after ${label}'s move`;
     }
   });

@@ -22,7 +22,7 @@ DEFAULT_SHIP_STATS: dict[ShipKind, ShipStats] = {
     ShipKind.SUBMARINE: ShipStats(
         movement=3, movement_submerged=1, hp=4, damage=4, asw=1, cost=4
     ),
-    ShipKind.PATROL_BOAT: ShipStats(movement=6, hp=2, damage=1, asw=2, cost=1),
+    ShipKind.PATROL_BOAT: ShipStats(movement=6, hp=2, damage=1, asw=2, cost=2),
 }
 
 DEFAULT_FLEET: dict[ShipKind, int] = {
@@ -125,6 +125,15 @@ class ShipStatsConfig:
 @dataclass
 class FleetConfig:
     counts: dict[ShipKind, int] = field(default_factory=lambda: dict(DEFAULT_FLEET))
+    # Optional per-player override -- if a player's id is a key here, their
+    # starting fleet uses ONLY this dict instead of `counts` above (not
+    # merged with it). Lets a scenario config give the two sides genuinely
+    # different starting fleets (e.g. an equal-cost matchup test: one side
+    # all Battleships, the other all Destroyers) -- see
+    # tla.fleet_setup.place_initial_fleets. `None` (the default) keeps
+    # every existing config's symmetric behavior unchanged; a player with
+    # no entry here still falls back to the shared `counts`.
+    counts_by_player: dict[PlayerId, dict[ShipKind, int]] | None = None
 
 
 @dataclass
@@ -148,6 +157,12 @@ class ProductionConfig:
             ShipKind.PATROL_BOAT,
         ]
     )
+    # Optional per-player override, same idea as FleetConfig.
+    # counts_by_player -- a player's own sequence entirely replaces the
+    # shared `build_order` above for their ports, rather than merging with
+    # it (see tla.production.run_production). `None` (the default) keeps
+    # every existing config's symmetric behavior unchanged.
+    build_order_by_player: dict[PlayerId, list[ShipKind]] | None = None
     # A hard cap on each player's own total living ship count, checked
     # independently per player (one side hitting it never affects the
     # other's own production) -- added for a large map, where an
@@ -890,6 +905,9 @@ class Config:
         return _apply_overrides(cls(), data)
 
 
+_PLAYER_NAMES = {"a": PLAYER_A, "b": PLAYER_B}
+
+
 def _apply_overrides(base: Config, data: dict) -> Config:
     map_cfg = replace(base.map, **data.get("map", {}))
     ports_cfg = replace(base.ports, **data.get("ports", {}))
@@ -899,6 +917,16 @@ def _apply_overrides(base: Config, data: dict) -> Config:
         production_overrides["build_order"] = [
             ShipKind(name) for name in production_overrides["build_order"]
         ]
+    # "production_by_player": {"a": {"build_order": [...]}, "b": {...}} --
+    # a scenario config giving one or both sides their own fixed build
+    # sequence instead of the shared one above (see ProductionConfig.
+    # build_order_by_player's own docstring). A side with no entry here
+    # still falls back to the shared build_order.
+    if "production_by_player" in data:
+        production_overrides["build_order_by_player"] = {
+            _PLAYER_NAMES[name.lower()]: [ShipKind(kind_name) for kind_name in overrides["build_order"]]
+            for name, overrides in data["production_by_player"].items()
+        }
     production_cfg = replace(base.production, **production_overrides)
 
     combat_cfg = replace(base.combat, **data.get("combat", {}))
@@ -909,12 +937,23 @@ def _apply_overrides(base: Config, data: dict) -> Config:
 
     player_kinds = dict(base.player_kinds)
     for name, kind in data.get("player_kinds", {}).items():
-        player_kinds[{"a": PLAYER_A, "b": PLAYER_B}[name.lower()]] = kind
+        player_kinds[_PLAYER_NAMES[name.lower()]] = kind
 
     fleet_counts = dict(base.fleet.counts)
     for name, count in data.get("fleet", {}).items():
         fleet_counts[ShipKind(name)] = count
-    fleet_cfg = FleetConfig(counts=fleet_counts)
+    # "fleet_by_player": {"a": {"battleship": 4}, "b": {"destroyer": 10}}
+    # -- a scenario config giving one or both sides a starting fleet that
+    # entirely replaces the shared `counts` above (see FleetConfig.
+    # counts_by_player's own docstring). A side with no entry here still
+    # falls back to the shared `counts`.
+    fleet_counts_by_player = None
+    if "fleet_by_player" in data:
+        fleet_counts_by_player = {
+            _PLAYER_NAMES[name.lower()]: {ShipKind(kind_name): count for kind_name, count in counts.items()}
+            for name, counts in data["fleet_by_player"].items()
+        }
+    fleet_cfg = FleetConfig(counts=fleet_counts, counts_by_player=fleet_counts_by_player)
 
     ship_stats = dict(base.ship_stats.stats)
     for name, overrides in data.get("ship_stats", {}).items():

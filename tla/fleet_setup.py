@@ -29,7 +29,12 @@ def place_initial_fleets(board: Board, config: Config, seed: int) -> dict[int, S
     for player in (PLAYER_A, PLAYER_B):
         ports = board.ports_for(player)
         occupied: set[AxialCoord] = set()
-        for kind, count in config.fleet.counts.items():
+        # A per-player override (see FleetConfig.counts_by_player) entirely
+        # replaces the shared `counts` for this player's own starting
+        # fleet -- e.g. a matchup-testing scenario where one side starts
+        # with only Battleships and the other only Destroyers.
+        counts = (config.fleet.counts_by_player or {}).get(player, config.fleet.counts)
+        for kind, count in counts.items():
             stats = config.ship_stats.stats[kind]
             for _ in range(count):
                 coord = _pick_start_hex(board, ports, occupied, main_sea, rng)

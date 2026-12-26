@@ -90,7 +90,13 @@ def run_production(game_state: GameState, player: PlayerId) -> None:
     progress = player_state.port_production
     stats = game_state.config.ship_stats.stats
     points_per_turn = game_state.config.production.points_per_turn
-    build_order = game_state.config.production.build_order
+    # A per-player override (see ProductionConfig.build_order_by_player)
+    # entirely replaces the shared sequence for this player's own ports --
+    # e.g. a matchup-testing scenario where one side only ever builds
+    # Battleships and the other only Destroyers.
+    build_order = (game_state.config.production.build_order_by_player or {}).get(
+        player, game_state.config.production.build_order
+    )
     max_ships = game_state.config.production.max_ships
     if not build_order:
         return

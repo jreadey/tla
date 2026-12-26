@@ -43,18 +43,41 @@ import {
 } from "./colors.js";
 import { drawShipGlyph } from "./ship_glyphs.js";
 
+// Default labels wherever a caller doesn't supply real player handles
+// (solo-vs-AI play, or an older multiplayer link that predates the
+// hand-off contract's playerAName/playerBName params -- see main.js).
+export const DEFAULT_PLAYER_LABELS = { 1: "Player A", 2: "Player B" };
+
 const SCOREBOARD_WIDTH = 230;
 const SCOREBOARD_HEADER_HEIGHT = 26;
-const SCOREBOARD_FLAG_ROW_HEIGHT = 24;
 const SCOREBOARD_LINE_HEIGHT = 20;
 const SCOREBOARD_PADDING = 10;
 const SCOREBOARD_MARGIN = 14;
 const SCOREBOARD_LABEL_COL_WIDTH = 55;
 const SCOREBOARD_FLAG_SIZE = 16;
+// Fixed offset rather than measuring "Scoreboard"'s rendered text width --
+// it's a constant string, and there's plenty of slack before the toggle
+// button on the header's other end either way.
+const SCOREBOARD_FLAG_LEFT = 135;
+const SCOREBOARD_TOGGLE_SIZE = 16;
 const SCOREBOARD_ROWS = ["Ships", "Lost", "HP"];
 
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
+}
+
+// Shortens `text` with a trailing ellipsis if it would overflow
+// `maxWidth` under ctx's *currently set* font -- caller must set font
+// before calling. Used wherever a user-supplied handle (unbounded
+// length, unlike the fixed "Player A"/"Player B" labels it can replace)
+// needs to fit a fixed-width column.
+function fitText(ctx, text, maxWidth) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let truncated = text;
+  while (truncated.length > 1 && ctx.measureText(`${truncated}…`).width > maxWidth) {
+    truncated = truncated.slice(0, -1);
+  }
+  return `${truncated}…`;
 }
 
 function roundedRect(ctx, left, top, width, height, radius = 6) {
@@ -76,10 +99,15 @@ function roundedRect(ctx, left, top, width, height, radius = 6) {
 export class Scoreboard {
   constructor() {
     this.pos = null; // {left, top} -- lazily defaulted top-right, draggable after
+    // Collapsed: header strip only (title, flag, toggle) -- no stat rows.
+    // For small window sizes where the full panel takes up too much room
+    // (see also web/js/game.js's SCALE_TO_WINDOW experiment).
+    this.collapsed = false;
   }
 
   height() {
-    return SCOREBOARD_HEADER_HEIGHT + SCOREBOARD_FLAG_ROW_HEIGHT + SCOREBOARD_PADDING + SCOREBOARD_LINE_HEIGHT * 3;
+    if (this.collapsed) return SCOREBOARD_HEADER_HEIGHT;
+    return SCOREBOARD_HEADER_HEIGHT + SCOREBOARD_PADDING + SCOREBOARD_LINE_HEIGHT * 3;
   }
 
   geometry(canvas) {
@@ -99,11 +127,13 @@ export class Scoreboard {
     return x >= g.left && x <= g.left + g.width && y >= g.top && y <= g.top + g.height;
   }
 
+  // Flag and toggle both live in the header strip now (not a dedicated
+  // row of their own), so their rects only ever depend on g.left/g.top,
+  // never g.height -- safe to compute regardless of collapsed state.
   flagRect(canvas) {
     const g = this.geometry(canvas);
-    const rowTop = g.top + SCOREBOARD_HEADER_HEIGHT;
-    const iconLeft = g.left + SCOREBOARD_PADDING + 6;
-    const iconTop = rowTop + (SCOREBOARD_FLAG_ROW_HEIGHT - SCOREBOARD_FLAG_SIZE) / 2;
+    const iconLeft = g.left + SCOREBOARD_FLAG_LEFT;
+    const iconTop = g.top + (SCOREBOARD_HEADER_HEIGHT - SCOREBOARD_FLAG_SIZE) / 2;
     return { left: iconLeft, top: iconTop, width: SCOREBOARD_FLAG_SIZE, height: SCOREBOARD_FLAG_SIZE };
   }
 
@@ -112,12 +142,28 @@ export class Scoreboard {
     return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
   }
 
+  toggleRect(canvas) {
+    const g = this.geometry(canvas);
+    const iconLeft = g.left + g.width - SCOREBOARD_PADDING - SCOREBOARD_TOGGLE_SIZE;
+    const iconTop = g.top + (SCOREBOARD_HEADER_HEIGHT - SCOREBOARD_TOGGLE_SIZE) / 2;
+    return { left: iconLeft, top: iconTop, width: SCOREBOARD_TOGGLE_SIZE, height: SCOREBOARD_TOGGLE_SIZE };
+  }
+
+  pointInToggle(canvas, x, y) {
+    const r = this.toggleRect(canvas);
+    return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
+  }
+
+  toggle() {
+    this.collapsed = !this.collapsed;
+  }
+
   drag(dx, dy) {
     if (!this.pos) return;
     this.pos = { left: this.pos.left + dx, top: this.pos.top + dy };
   }
 
-  draw(ctx, canvas, { shipCounts, lostCounts, hpTotals, flagHovered }) {
+  draw(ctx, canvas, { shipCounts, lostCounts, hpTotals, flagHovered, toggleHovered, labels = DEFAULT_PLAYER_LABELS }) {
     const g = this.geometry(canvas);
     ctx.fillStyle = SCOREBOARD_BG;
     roundedRect(ctx, g.left, g.top, g.width, g.height);
@@ -131,25 +177,38 @@ export class Scoreboard {
     ctx.textAlign = "left";
     ctx.fillText("Scoreboard", g.left + SCOREBOARD_PADDING, g.top + SCOREBOARD_HEADER_HEIGHT / 2);
 
-    const flagRow = g.top + SCOREBOARD_HEADER_HEIGHT;
     if (flagHovered) {
+      const r = this.flagRect(canvas);
       ctx.fillStyle = SCOREBOARD_FLAG_HOVER_BG;
-      ctx.fillRect(g.left, flagRow, g.width, SCOREBOARD_FLAG_ROW_HEIGHT);
+      ctx.fillRect(r.left - 3, r.top - 3, r.width + 6, r.height + 6);
     }
     this._drawFlag(ctx, this.flagRect(canvas));
+
+    if (toggleHovered) {
+      const r = this.toggleRect(canvas);
+      ctx.fillStyle = SCOREBOARD_FLAG_HOVER_BG;
+      ctx.fillRect(r.left - 3, r.top - 3, r.width + 6, r.height + 6);
+    }
+    this._drawToggle(ctx, this.toggleRect(canvas));
+
+    if (this.collapsed) return;
 
     const valueColWidth = (g.width - SCOREBOARD_LABEL_COL_WIDTH) / 2;
     const colCenters = [
       g.left + SCOREBOARD_LABEL_COL_WIDTH + valueColWidth * 0.5,
       g.left + SCOREBOARD_LABEL_COL_WIDTH + valueColWidth * 1.5,
     ];
-    const headerY = flagRow + SCOREBOARD_FLAG_ROW_HEIGHT + SCOREBOARD_PADDING / 2;
+    const headerY = g.top + SCOREBOARD_HEADER_HEIGHT + SCOREBOARD_PADDING / 2;
     ctx.textAlign = "center";
     ctx.font = "bold 12px sans-serif";
+    // A user handle (unlike the fixed "Player A"/"Player B" default) has
+    // no guaranteed length -- fit it to the column rather than letting it
+    // overflow into its neighbor.
+    const headerMaxWidth = valueColWidth - 6;
     ctx.fillStyle = rgb(PLAYER_COLORS[1]);
-    ctx.fillText("Player A", colCenters[0], headerY);
+    ctx.fillText(fitText(ctx, labels[1], headerMaxWidth), colCenters[0], headerY);
     ctx.fillStyle = rgb(PLAYER_COLORS[2]);
-    ctx.fillText("Player B", colCenters[1], headerY);
+    ctx.fillText(fitText(ctx, labels[2], headerMaxWidth), colCenters[1], headerY);
 
     const rowsTop = headerY + SCOREBOARD_LINE_HEIGHT * 0.5;
     const values = [
@@ -186,6 +245,28 @@ export class Scoreboard {
     ctx.lineTo(left, top + height * 0.4);
     ctx.closePath();
     ctx.fill();
+  }
+
+  // A small outlined box with a minus (collapse) or plus (expand) glyph
+  // -- hand-drawn lines rather than a text character, matching the
+  // flag's own vector-drawn style rather than relying on font rendering.
+  _drawToggle(ctx, rect) {
+    const { left, top, width, height } = rect;
+    ctx.strokeStyle = SCOREBOARD_FLAG_POLE_COLOR;
+    ctx.lineWidth = 1.5;
+    roundedRect(ctx, left, top, width, height, 2);
+    ctx.stroke();
+    const cx = left + width / 2;
+    const cy = top + height / 2;
+    const arm = width * 0.3;
+    ctx.beginPath();
+    ctx.moveTo(cx - arm, cy);
+    ctx.lineTo(cx + arm, cy);
+    if (this.collapsed) {
+      ctx.moveTo(cx, cy - arm);
+      ctx.lineTo(cx, cy + arm);
+    }
+    ctx.stroke();
   }
 }
 
@@ -415,7 +496,7 @@ export function drawDimOverlay(ctx, canvas, color) {
 export const HELP_CONTROLS_LINES = [
   "MOVING & CAMERA",
   "  Drag your own ship, release to move it",
-  "  Right-click drag: pan    Mouse wheel: zoom",
+  "  Drag empty water: pan    Mouse wheel / pinch: zoom",
   "",
   "TURNS & COMBAT",
   "  Enter: end your move phase, or continue a battle round",
@@ -425,6 +506,7 @@ export const HELP_CONTROLS_LINES = [
   "",
   "PORTS & WINNING",
   "  Click a port you control to see its production queue",
+  "  (tap it again, the x in its corner, or Escape, to close it)",
   "  Capture an enemy port by moving a ship onto it",
   "  Win by sinking the enemy's whole fleet, or by holding every port",
   "  on the map for one full turn running",
@@ -432,6 +514,7 @@ export const HELP_CONTROLS_LINES = [
   "OTHER",
   "  Q, or the flag icon by the scoreboard: surrender",
   "  H: toggle this help screen    Left/Right: switch page",
+  "  The button bar at the bottom mirrors every action -- no keyboard needed",
 ];
 
 const HELP_UNITS_COLUMNS = ["Cost", "HP", "Attack", "ASW"];
@@ -551,6 +634,8 @@ const PORT_PANEL_MARGIN = 14;
 const PORT_PANEL_ICON_ROW_HEIGHT = 92;
 const PORT_PANEL_HEADER_HEIGHT = 30;
 const PORT_PANEL_MIN_WIDTH = 230;
+const PORT_PANEL_CLOSE_SIZE = 16;
+const PORT_PANEL_CLOSE_PADDING = 8;
 
 export function portPanelGeometry(canvas) {
   const width = PORT_PANEL_MIN_WIDTH;
@@ -565,7 +650,24 @@ export function pointInPortPanel(canvas, x, y) {
   return x >= g.left && x <= g.left + g.width && y >= g.top && y <= g.top + g.height;
 }
 
-export function drawPortPanel(ctx, canvas, { kind, points, cost }) {
+// Small "x" in the panel's header, top-right -- tapping the port's own
+// hex again (or Escape, on a keyboard) already closes this panel, but
+// neither is discoverable on a touch device with the panel's info
+// covering the port itself, so this is the explicit, visible affordance.
+// Same corner/size convention as the scoreboard's own collapse toggle.
+export function portPanelCloseRect(canvas) {
+  const g = portPanelGeometry(canvas);
+  const left = g.left + g.width - PORT_PANEL_CLOSE_PADDING - PORT_PANEL_CLOSE_SIZE;
+  const top = g.top + (PORT_PANEL_HEADER_HEIGHT - PORT_PANEL_CLOSE_SIZE) / 2;
+  return { left, top, width: PORT_PANEL_CLOSE_SIZE, height: PORT_PANEL_CLOSE_SIZE };
+}
+
+export function pointInPortPanelClose(canvas, x, y) {
+  const r = portPanelCloseRect(canvas);
+  return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
+}
+
+export function drawPortPanel(ctx, canvas, { kind, points, cost }, { closeHovered = false } = {}) {
   const g = portPanelGeometry(canvas);
   ctx.fillStyle = PORT_PANEL_BG;
   roundedRect(ctx, g.left, g.top, g.width, g.height, 8);
@@ -574,6 +676,20 @@ export function drawPortPanel(ctx, canvas, { kind, points, cost }) {
   ctx.font = "bold 13px sans-serif";
   ctx.fillStyle = TEXT_WHITE;
   ctx.fillText("Building", g.left + g.width / 2, g.top + PORT_PANEL_HEADER_HEIGHT / 2 + PORT_PANEL_MARGIN / 2);
+
+  const closeRect = portPanelCloseRect(canvas);
+  if (closeHovered) {
+    ctx.fillStyle = SCOREBOARD_FLAG_HOVER_BG;
+    ctx.fillRect(closeRect.left - 3, closeRect.top - 3, closeRect.width + 6, closeRect.height + 6);
+  }
+  ctx.strokeStyle = SCOREBOARD_FLAG_POLE_COLOR;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(closeRect.left, closeRect.top);
+  ctx.lineTo(closeRect.left + closeRect.width, closeRect.top + closeRect.height);
+  ctx.moveTo(closeRect.left + closeRect.width, closeRect.top);
+  ctx.lineTo(closeRect.left, closeRect.top + closeRect.height);
+  ctx.stroke();
 
   const iconCenterY = g.top + PORT_PANEL_HEADER_HEIGHT + PORT_PANEL_ICON_ROW_HEIGHT / 2;
   drawShipGlyph(ctx, [g.left + g.width / 2, iconCenterY - 14], 24, kind, "rgb(220, 220, 220)", {});
@@ -616,4 +732,94 @@ export function drawHoverTooltip(ctx, canvas, mouseX, mouseY, lines, barColorRgb
   lines.forEach((line, i) => {
     ctx.fillText(line, left + TOOLTIP_PADDING, top + TOOLTIP_PADDING + i * TOOLTIP_LINE_HEIGHT);
   });
+}
+
+// ---------------------------------------------------------------------
+// Bottom button bar -- on-screen equivalents of the keyboard-only
+// actions (T/Enter/Q/H), plus the battle Stay-and-Fight/Retreat and
+// surrender Confirm/Cancel decisions, neither of which had any tap
+// equivalent at all -- so a touch-only device (no physical keyboard)
+// can fully play the game. Which buttons show is entirely game.js's own
+// call (see buttonBarSpec there); this module only lays out, draws, and
+// hit-tests an arbitrary row of labeled buttons along the bottom edge.
+// `bottomOffset` shifts the whole row up (e.g. to clear the port panel,
+// which also docks at the bottom) -- 0 leaves it at its usual resting
+// place just above the screen edge.
+// ---------------------------------------------------------------------
+const BUTTON_HEIGHT = 44;
+const BUTTON_GAP = 8;
+const BUTTON_MAX_WIDTH = 160;
+const BUTTON_MARGIN_BOTTOM = 14;
+const BUTTON_BG = "rgba(25, 25, 25, 0.88)";
+const BUTTON_BG_HOVER = "rgba(65, 65, 65, 0.92)";
+const BUTTON_BG_DISABLED = "rgba(25, 25, 25, 0.5)";
+const BUTTON_BORDER = "rgba(255, 255, 255, 0.35)";
+const BUTTON_TEXT_DISABLED = "rgba(255, 255, 255, 0.4)";
+
+export function buttonBarRects(canvas, buttons, bottomOffset = 0) {
+  const n = buttons.length;
+  const width = Math.min(canvas.width - BUTTON_GAP * 2, n * BUTTON_MAX_WIDTH + BUTTON_GAP * (n - 1));
+  const buttonWidth = (width - BUTTON_GAP * (n - 1)) / n;
+  const left = (canvas.width - width) / 2;
+  const top = canvas.height - BUTTON_MARGIN_BOTTOM - BUTTON_HEIGHT - bottomOffset;
+  return buttons.map((button, i) => ({
+    ...button,
+    left: left + i * (buttonWidth + BUTTON_GAP),
+    top,
+    width: buttonWidth,
+    height: BUTTON_HEIGHT,
+  }));
+}
+
+export function buttonBarIndexAt(canvas, buttons, bottomOffset, x, y) {
+  return buttonBarRects(canvas, buttons, bottomOffset).findIndex(
+    (r) => !r.disabled && x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height,
+  );
+}
+
+export function drawButtonBar(ctx, canvas, buttons, { bottomOffset = 0, hoveredIndex = -1 } = {}) {
+  const rects = buttonBarRects(canvas, buttons, bottomOffset);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = "bold 13px sans-serif";
+  rects.forEach((r, i) => {
+    ctx.fillStyle = r.disabled ? BUTTON_BG_DISABLED : i === hoveredIndex ? BUTTON_BG_HOVER : BUTTON_BG;
+    roundedRect(ctx, r.left, r.top, r.width, r.height, 8);
+    ctx.fill();
+    ctx.strokeStyle = BUTTON_BORDER;
+    ctx.lineWidth = 1.5;
+    roundedRect(ctx, r.left, r.top, r.width, r.height, 8);
+    ctx.stroke();
+    ctx.fillStyle = r.disabled ? BUTTON_TEXT_DISABLED : TEXT_WHITE;
+    ctx.fillText(r.label, r.left + r.width / 2, r.top + r.height / 2);
+  });
+}
+
+// ---------------------------------------------------------------------
+// Victory banner -- a big, translucent "<Player> wins!" watermark across
+// the center of the final board, replacing the status bar's small
+// corner text as the main "the game just ended" signal (user's own
+// request: large and transparent, so the ending battle is still visible
+// through it rather than hidden behind an opaque box the way the
+// sunk/surrender/turn-report message boxes are). Font size is scaled to
+// the canvas, with a fallback shrink if the text would still overflow a
+// narrow window.
+// ---------------------------------------------------------------------
+export function drawVictoryBanner(ctx, canvas, winnerLabel, winnerColorRgbString) {
+  const text = `${winnerLabel} wins!`;
+  let fontSize = Math.max(36, Math.min(120, canvas.width * 0.1));
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `bold ${fontSize}px sans-serif`;
+  const maxWidth = canvas.width * 0.92;
+  const measured = ctx.measureText(text).width;
+  if (measured > maxWidth) {
+    fontSize *= maxWidth / measured;
+    ctx.font = `bold ${fontSize}px sans-serif`;
+  }
+  ctx.save();
+  ctx.globalAlpha = 0.3;
+  ctx.fillStyle = winnerColorRgbString;
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+  ctx.restore();
 }

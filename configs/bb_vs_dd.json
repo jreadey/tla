@@ -1,0 +1,24 @@
+{
+  "_comment": "Equal-cost matchup test (see COMBAT_BALANCE.md): Player A starts with 4 Battleships and only ever builds more Battleships; Player B starts with 10 Destroyers and only ever builds more Destroyers. Both sides' ports earn the same points_per_turn, so the two fleets stay roughly equal-cost over time too, not just at the start. Launch with e.g. `python main.py --config configs/bb_vs_dd.json --ai b` to play Player A yourself against an AI-controlled Player B, or `--ai a` for the reverse, or omit --ai to control both sides, or add --replay a_path.jsonl to capture a log for replay_gui.py afterward.",
+  "map": {
+    "width": 22,
+    "height": 14,
+    "noise_scale": 6.0,
+    "max_generation_attempts": 300
+  },
+  "ports": {
+    "ports_per_player": 2,
+    "min_port_spacing": 2
+  },
+  "production": {
+    "points_per_turn": 10
+  },
+  "production_by_player": {
+    "a": { "build_order": ["battleship"] },
+    "b": { "build_order": ["destroyer"] }
+  },
+  "fleet_by_player": {
+    "a": { "battleship": 4 },
+    "b": { "destroyer": 10 }
+  }
+}

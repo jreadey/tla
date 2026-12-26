@@ -15,7 +15,18 @@
     font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     z-index: 1;
   }
-  canvas { display: block; }
+  canvas {
+    display: block;
+    /* Pointer Events drive all pan/zoom/drag ourselves -- suppress the
+       browser's own native touch scrolling/pinch-zoom/double-tap-zoom on
+       the canvas so they don't fight our gesture handling, and the
+       long-press callout/selection iOS Safari would otherwise offer on a
+       canvas with no real text in it. */
+    touch-action: none;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
 </style>
 </head>
 <body>

@@ -225,9 +225,26 @@ def config_from_full_dict(data: dict) -> Config:
     ship_stats_cfg = ShipStatsConfig(
         stats={ShipKind(name): ShipStats(**stats) for name, stats in data["ship_stats"]["stats"].items()}
     )
-    fleet_cfg = FleetConfig(counts={ShipKind(name): count for name, count in data["fleet"]["counts"].items()})
+    counts_by_player = data["fleet"].get("counts_by_player")
+    fleet_cfg = FleetConfig(
+        counts={ShipKind(name): count for name, count in data["fleet"]["counts"].items()},
+        counts_by_player=(
+            {
+                int(player): {ShipKind(name): count for name, count in counts.items()}
+                for player, counts in counts_by_player.items()
+            }
+            if counts_by_player is not None
+            else None
+        ),
+    )
     production_data = dict(data["production"])
     production_data["build_order"] = [ShipKind(name) for name in production_data["build_order"]]
+    build_order_by_player = production_data.get("build_order_by_player")
+    if build_order_by_player is not None:
+        production_data["build_order_by_player"] = {
+            int(player): [ShipKind(name) for name in build_order]
+            for player, build_order in build_order_by_player.items()
+        }
     return Config(
         map=MapConfig(**data["map"]),
         ports=PortConfig(**data["ports"]),

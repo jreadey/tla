@@ -103,7 +103,15 @@ async function startSoloGame(supabaseConfig) {
 // different ones that happen to share an id. Both seats write to the
 // same tla_events stream now (see game.js's own Realtime sync) -- each
 // just applies the *other* seat's own moves instead of computing them.
-async function startMultiplayerHost(gameId, playerAUserId, playerBUserId, supabaseConfig) {
+//
+// `playerNames` ({1, 2} -> display handle) is optional and purely
+// cosmetic -- game.js falls back to "Player A"/"Player B" when it's
+// missing (an older link, or a lobby that hasn't been updated to send
+// it yet). The lobby already knows both handles from its own
+// login/matchmaking, so this is just it passing that along, not a new
+// lookup -- this repo still never queries Supabase for identity itself
+// (see main()'s own playerAName/playerBName parsing).
+async function startMultiplayerHost(gameId, playerAUserId, playerBUserId, playerNames, supabaseConfig) {
   const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
   STATUS_EL.textContent = "Generating map...";
   // seed: null -- see startSoloGame's own comment on why.
@@ -116,13 +124,13 @@ async function startMultiplayerHost(gameId, playerAUserId, playerBUserId, supaba
     playerAUserId,
     playerBUserId,
   });
-  startGame(engine, CANVAS, STATUS_EL, game, { supabaseSink, mySeat: 1 });
+  startGame(engine, CANVAS, STATUS_EL, game, { supabaseSink, mySeat: 1, playerNames });
 }
 
 // writeInitialRecord: false -- this seat didn't generate the game, it
 // has no "initial" of its own to push; the host already pushed the one
 // both sides share (see game.js's own startGame docstring).
-async function startMultiplayerJoin(gameId, playerAUserId, playerBUserId, supabaseConfig) {
+async function startMultiplayerJoin(gameId, playerAUserId, playerBUserId, playerNames, supabaseConfig) {
   const { SUPABASE_URL, SUPABASE_ANON_KEY } = supabaseConfig;
   STATUS_EL.textContent = "Loading game...";
   const [engine, record] = await Promise.all([
@@ -137,7 +145,7 @@ async function startMultiplayerJoin(gameId, playerAUserId, playerBUserId, supaba
     playerAUserId,
     playerBUserId,
   });
-  startGame(engine, CANVAS, STATUS_EL, game, { supabaseSink, mySeat: 2, writeInitialRecord: false });
+  startGame(engine, CANVAS, STATUS_EL, game, { supabaseSink, mySeat: 2, writeInitialRecord: false, playerNames });
 }
 
 async function main() {
@@ -150,6 +158,14 @@ async function main() {
   const gameId = params.get("game");
   const seat = params.get("seat");
 
+  // Optional, cosmetic -- real display handles from the lobby (see
+  // startMultiplayerHost's own comment on playerNames). `null` for
+  // either one lets game.js/spectate.js fall back to "Player A"/"Player
+  // B" rather than showing a half-populated labels object.
+  const playerAName = params.get("playerAName");
+  const playerBName = params.get("playerBName");
+  const playerNames = playerAName && playerBName ? { 1: playerAName, 2: playerBName } : undefined;
+
   if (gameId && !seat) {
     // ?game=<id> alone -- watch an in-progress game from another tab,
     // live, via its Supabase replay-sync stream, instead of generating a
@@ -157,13 +173,14 @@ async function main() {
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
       throw new Error("Spectating needs Supabase configured on this deployment (see supabase_config.js)");
     }
-    await startSpectating(CANVAS, STATUS_EL, { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, gameId });
+    await startSpectating(CANVAS, STATUS_EL, { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, gameId, playerNames });
     return;
   }
 
   if (gameId && seat) {
-    // ?game=<id>&seat=a|b&playerA=<id>&playerB=<id> -- the multiplayer
-    // hand-off contract, see startMultiplayerHost/startMultiplayerJoin.
+    // ?game=<id>&seat=a|b&playerA=<id>&playerB=<id>[&playerAName=<name>
+    // &playerBName=<name>] -- the multiplayer hand-off contract, see
+    // startMultiplayerHost/startMultiplayerJoin.
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
       throw new Error("Multiplayer needs Supabase configured on this deployment (see supabase_config.js)");
     }
@@ -173,9 +190,9 @@ async function main() {
       throw new Error("Multiplayer needs playerA and playerB in the URL");
     }
     if (seat === "a") {
-      await startMultiplayerHost(gameId, playerAUserId, playerBUserId, supabaseConfig);
+      await startMultiplayerHost(gameId, playerAUserId, playerBUserId, playerNames, supabaseConfig);
     } else if (seat === "b") {
-      await startMultiplayerJoin(gameId, playerAUserId, playerBUserId, supabaseConfig);
+      await startMultiplayerJoin(gameId, playerAUserId, playerBUserId, playerNames, supabaseConfig);
     } else {
       throw new Error(`seat must be "a" or "b", got ${JSON.stringify(seat)}`);
     }

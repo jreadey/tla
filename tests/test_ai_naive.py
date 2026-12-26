@@ -192,8 +192,8 @@ def test_decide_battle_retreats_once_the_race_turns_unfavorable():
 
 
 def test_decide_battle_retreats_on_a_non_worthwhile_tie():
-    # Destroyer (cost 4) vs patrol boat (cost 1) at HP levels that make it
-    # an exact race tie -- trading a cost-4 destroyer for a cost-1 patrol
+    # Destroyer (cost 4) vs patrol boat (cost 2) at HP levels that make it
+    # an exact race tie -- trading a cost-4 destroyer for a cost-2 patrol
     # boat isn't worth it even at even odds.
     attacker = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1, hp=2)
     defender = _ship(AxialCoord(1, 0), ShipKind.PATROL_BOAT, PLAYER_B, 2, hp=4)
@@ -2460,7 +2460,7 @@ def test_favorable_attack_tie_tolerant_accepts_a_mutual_kill_trade():
 
 
 def test_favorable_attack_declines_a_non_worthwhile_tie_even_without_aggressive():
-    # Destroyer (cost 4) vs a patrol boat (cost 1) at HP levels that tie
+    # Destroyer (cost 4) vs a patrol boat (cost 2) at HP levels that tie
     # the race -- not accepted even under the default (non-tie_tolerant)
     # gate, since trading down in value isn't worth it.
     board = _sea_board()

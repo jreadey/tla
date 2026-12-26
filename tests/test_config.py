@@ -1,6 +1,8 @@
 import json
 
 from tla.config import Config
+from tla.ship import ShipKind
+from tla.tile import PLAYER_A, PLAYER_B
 
 
 def test_from_dict_matches_load_for_the_same_json(tmp_path):
@@ -28,3 +30,31 @@ def test_load_with_no_path_matches_default_config():
 
 def test_from_dict_with_empty_dict_matches_default_config():
     assert Config.from_dict({}) == Config()
+
+
+def test_from_dict_parses_fleet_and_production_by_player():
+    data = {
+        "fleet_by_player": {
+            "a": {"battleship": 4},
+            "b": {"destroyer": 10},
+        },
+        "production_by_player": {
+            "a": {"build_order": ["battleship"]},
+            "b": {"build_order": ["destroyer"]},
+        },
+    }
+
+    config = Config.from_dict(data)
+
+    assert config.fleet.counts_by_player == {
+        PLAYER_A: {ShipKind.BATTLESHIP: 4},
+        PLAYER_B: {ShipKind.DESTROYER: 10},
+    }
+    assert config.production.build_order_by_player == {
+        PLAYER_A: [ShipKind.BATTLESHIP],
+        PLAYER_B: [ShipKind.DESTROYER],
+    }
+    # A config with neither key set still gets None for both -- the
+    # "no override, use the shared default" case -- not an empty dict.
+    assert Config.from_dict({}).fleet.counts_by_player is None
+    assert Config.from_dict({}).production.build_order_by_player is None

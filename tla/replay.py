@@ -148,7 +148,17 @@ def _config_dict(config: Config) -> dict:
     data["fleet"]["counts"] = {
         kind.value: count for kind, count in data["fleet"]["counts"].items()
     }
+    if data["fleet"]["counts_by_player"] is not None:
+        data["fleet"]["counts_by_player"] = {
+            str(player): {kind.value: count for kind, count in counts.items()}
+            for player, counts in data["fleet"]["counts_by_player"].items()
+        }
     data["production"]["build_order"] = [kind.value for kind in data["production"]["build_order"]]
+    if data["production"]["build_order_by_player"] is not None:
+        data["production"]["build_order_by_player"] = {
+            str(player): [kind.value for kind in build_order]
+            for player, build_order in data["production"]["build_order_by_player"].items()
+        }
     return data
 
 

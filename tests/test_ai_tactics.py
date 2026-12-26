@@ -122,7 +122,7 @@ def test_secures_kill_is_false_when_the_attacker_cannot_hurt_the_target():
 def test_would_secure_kill_finds_the_candidate_that_secures_it():
     # Neither ship needs to be "the best matchup" to be picked -- would_
     # secure_kill just needs to find one that actually secures the kill
-    # (see secures_kill): the patrol boat (cost 1) is a clear losing race
+    # (see secures_kill): the patrol boat (cost 2) is a clear losing race
     # against a battleship, but the cruiser (cost 7) ties it at HP levels
     # that make the trade worthwhile (target cost 10 > 7).
     board = _sea_board()
@@ -225,7 +225,7 @@ def test_secure_kills_pass_is_a_no_op_when_tactics_disabled():
 
 
 def test_secure_kills_pass_prioritizes_the_higher_value_target_first():
-    # One battleship can reach and secure either a patrol boat (cost 1,
+    # One battleship can reach and secure either a patrol boat (cost 2,
     # damage 1) or a cruiser (cost 7, damage 3) -- it only gets to attack
     # once this turn, so the pass should commit it to the higher future-
     # damage-removed target (the cruiser), leaving the patrol boat alone,

@@ -79,17 +79,20 @@ SCOREBOARD_MARGIN = 14.0
 # Player B's own value columns. 1 (header strip) + 1 (column-header row,
 # "Player A"/"Player B") + 3 (one per stat) rows total.
 SCOREBOARD_LABEL_COL_WIDTH = 55.0
+# 1 (the "Player A"/"Player B" column-header row) + 3 (one per stat).
 SCOREBOARD_ROWS = 4
-# A dedicated row just below the header strip, for the surrender ("white
-# flag") icon -- see _draw_scoreboard_flag/_scoreboard_flag_rect. Added on
-# top of the header/padding/stat-row heights below (not carved out of an
-# existing row) so the rest of the panel stays exactly as roomy as before,
-# per the user's own ask not to leave it scrunched up.
-SCOREBOARD_FLAG_ROW_HEIGHT = 24.0
+# The surrender ("white flag") icon lives in the header strip itself now
+# (see _draw_scoreboard_flag/_scoreboard_flag_rect), next to the title --
+# not a dedicated row of its own, so collapsing the panel down to just
+# the header still leaves it reachable.
 SCOREBOARD_FLAG_SIZE = 16.0
 SCOREBOARD_FLAG_COLOR = (235, 235, 235)
 SCOREBOARD_FLAG_POLE_COLOR = (150, 150, 150)
 SCOREBOARD_FLAG_HOVER_BG_COLOR = (70, 70, 70, 220)
+# Fixed offset past the title text rather than measuring it -- "Scoreboard"
+# is a constant string, and there's slack either side regardless.
+SCOREBOARD_FLAG_LEFT_OFFSET = 135.0
+SCOREBOARD_TOGGLE_SIZE = 16.0
 
 
 @dataclass
@@ -171,6 +174,18 @@ _PAN_KEYS = {
 ZOOM_STEP = 1.1
 MIN_ZOOM = 0.4
 MAX_ZOOM = 3.0
+
+# Experiment (user's own call, playtesting in progress -- easy to flip
+# back), matching web/js/game.js's own SCALE_TO_WINDOW flag for parity
+# between the two builds: whether a resize/orientation change re-fits
+# the camera to exactly show the whole map (True), or leaves the current
+# pan/zoom alone and only ever grows zoom to keep covering a bigger
+# window the way a plain resize always used to (False). Manual zoom
+# (wheel, +/-/0) and left-drag-pan (see _start_drag's own "nothing
+# grabbable here" fallback) are independent of this flag either way --
+# both are already floored at the current fit zoom (see _fit_zoom), so
+# they compose correctly without this flag needing to know about them.
+SCALE_TO_WINDOW = True
 
 TOOLTIP_BG_COLOR = (25, 25, 25, 230)
 TOOLTIP_TEXT_COLOR = arcade.color.WHITE
@@ -324,7 +339,7 @@ HELP_UNITS_NOTE_COLOR = (170, 170, 170)
 HELP_CONTROLS_TEXT = (
     "MOVING & CAMERA\n"
     "  Drag your own ship, release to move it\n"
-    "  Right-click drag, WASD, or arrow keys: pan\n"
+    "  Drag empty water, or WASD/arrow keys: pan\n"
     "  Mouse wheel, +/-, or 0: zoom in / out / reset\n"
     "  F11: toggle fullscreen\n"
     "\n"
@@ -449,6 +464,10 @@ class GameView(arcade.View):
         self._scoreboard_pos: tuple[float, float] | None = None
         self._dragging_scoreboard: bool = False
         self._scoreboard_drag_offset: tuple[float, float] = (0.0, 0.0)
+        # Collapsed: header strip only (title, flag, toggle) -- no stat
+        # rows. For small window sizes where the full panel takes up too
+        # much room (see also SCALE_TO_WINDOW).
+        self._scoreboard_collapsed: bool = False
         # Turn timer's own (left, bottom) screen position -- same pattern
         # as _scoreboard_pos just above (None until first drawn, see
         # _turn_timer_geometry; user-draggable, see on_mouse_press/_drag/
@@ -682,6 +701,13 @@ class GameView(arcade.View):
 
     def on_show_view(self) -> None:
         self.window.background_color = arcade.color.BLACK
+        if SCALE_TO_WINDOW:
+            # The initial window size (see app.py's compute_default_map_
+            # size) already roughly matches a freshly-generated default
+            # map, but a user-specified --config width/height can be
+            # very different from the actual window -- fit immediately
+            # rather than waiting for the player's first resize.
+            self._refit_zoom_to_window(self.window.width, self.window.height)
         self._maybe_start_ai_turn()
 
     def _maybe_start_ai_turn(self) -> None:
@@ -1037,7 +1063,41 @@ class GameView(arcade.View):
         # need to match the new window size, so panning isn't reset.
         self.camera.match_window(position=False)
         self.ui_camera.match_window(position=True)
-        self._grow_zoom_to_fill_window(width, height)
+        if SCALE_TO_WINDOW:
+            self._refit_zoom_to_window(width, height)
+        else:
+            self._grow_zoom_to_fill_window(width, height)
+
+    def _fit_zoom(self, width: int, height: int) -> float | None:
+        """The zoom level that shows the whole map with neither axis
+        cropped (contain, as opposed to _grow_zoom_to_fill_window's own
+        cover) -- `None` if the board has no real extent yet. Recomputed
+        fresh from *current* width/height each call (not cached), so it
+        tracks a live resize the same way web/js/render.js's own
+        fitScale() does -- shared by _refit_zoom_to_window and
+        on_mouse_drag's own pan-floor check below, so the two can never
+        disagree about where that floor actually is."""
+        min_x, min_y, max_x, max_y = self._board_pixel_bounds
+        natural_width = max_x - min_x
+        natural_height = max_y - min_y
+        if natural_width <= 0 or natural_height <= 0:
+            return None
+        return min(width / natural_width, height / natural_height)
+
+    def _refit_zoom_to_window(self, width: int, height: int) -> None:
+        """SCALE_TO_WINDOW's own resize behavior -- unlike
+        _grow_zoom_to_fill_window (cover: only ever zooms in, map always
+        at least fills the frame, cropping whichever axis overflows),
+        this is contain: always re-fit to *exactly* the zoom level that
+        shows the whole map with neither axis cropped (recentering too,
+        since at that exact zoom there's only one position that does
+        that) -- matches web/js/render.js's own refit(), same reasoning."""
+        fit_zoom = self._fit_zoom(width, height)
+        if fit_zoom is None:
+            return
+        min_x, min_y, max_x, max_y = self._board_pixel_bounds
+        self.camera.zoom = fit_zoom
+        self.camera.position = ((min_x + max_x) / 2, (min_y + max_y) / 2)
 
     def _grow_zoom_to_fill_window(self, width: int, height: int) -> None:
         """If the window has grown past the map's natural size at the
@@ -1137,7 +1197,8 @@ class GameView(arcade.View):
             return
 
         if symbol in _PAN_KEYS:
-            self._held_pan_keys.add(symbol)
+            if not SCALE_TO_WINDOW:
+                self._held_pan_keys.add(symbol)
         elif symbol == arcade.key.F11:
             self.window.set_fullscreen(not self.window.fullscreen)
         elif symbol == arcade.key.ESCAPE:
@@ -1238,6 +1299,11 @@ class GameView(arcade.View):
         if button == arcade.MOUSE_BUTTON_LEFT and self._point_in_scoreboard_flag(x, y):
             self._maybe_open_surrender_confirm()
             return
+        # Same reasoning as the flag check just above -- must win over
+        # starting a panel-drag there too.
+        if button == arcade.MOUSE_BUTTON_LEFT and self._point_in_scoreboard_toggle(x, y):
+            self._scoreboard_collapsed = not self._scoreboard_collapsed
+            return
         # Checked before every other guard below (even game-over) -- a UI
         # panel's own position is orthogonal to whatever else is going
         # on, and the user should always be able to drag it clear of
@@ -1287,9 +1353,6 @@ class GameView(arcade.View):
         if self.pending_sub_contact:
             self.pending_sub_contact = False
             self._resolve_battle_round()
-            return
-        if button == arcade.MOUSE_BUTTON_RIGHT:
-            self._dragging = True
             return
         if button != arcade.MOUSE_BUTTON_LEFT or self.active_battle is not None:
             return
@@ -1351,7 +1414,15 @@ class GameView(arcade.View):
                 self._open_port_panel(hex_coord)
             return
 
+        # Nothing grabbable here (no own ship with movement left, no
+        # friendly port to open) -- left-drag pans instead. Only the left
+        # button, since a right-button drag is awkward on a Mac trackpad;
+        # the camera's own pan already does nothing once the whole map
+        # already fits the window (see _zoom_toward_screen_point's own
+        # MIN_ZOOM/SCALE_TO_WINDOW handling), so this harmlessly does
+        # nothing until the player has actually zoomed in.
         self._close_port_panel()
+        self._dragging = True
 
     def _extend_drag(self, screen_x: float, screen_y: float) -> None:
         world = self.camera.unproject((screen_x, screen_y))
@@ -1515,9 +1586,10 @@ class GameView(arcade.View):
             if self._dragging_turn_timer:
                 self._dragging_turn_timer = False
                 return
+            if self._dragging:
+                self._dragging = False
+                return
             self._commit_drag()
-        if button == arcade.MOUSE_BUTTON_RIGHT:
-            self._dragging = False
 
     def on_mouse_drag(self, x: int, y: int, dx: int, dy: int, buttons: int, modifiers: int) -> None:
         if self._dragging_scoreboard:
@@ -1529,9 +1601,14 @@ class GameView(arcade.View):
             self._turn_timer_pos = (x - ox, y - oy)
             return
         if self._dragging:
-            cx, cy = self.camera.position
-            zoom = self.camera.zoom
-            self.camera.position = (cx - dx / zoom, cy - dy / zoom)
+            # A no-op at (or past) the zoom-out floor -- the whole map is
+            # already on screen then, so there's nothing for panning to
+            # reveal; same reasoning as web/js/render.js's own pan().
+            fit_zoom = self._fit_zoom(self.window.width, self.window.height)
+            if fit_zoom is None or self.camera.zoom > fit_zoom:
+                cx, cy = self.camera.position
+                zoom = self.camera.zoom
+                self.camera.position = (cx - dx / zoom, cy - dy / zoom)
         if self.drag_ship is not None:
             self._extend_drag(x, y)
         self._update_hover(x, y)
@@ -1727,9 +1804,29 @@ class GameView(arcade.View):
     def _zoom_toward_screen_point(self, screen_x: float, screen_y: float, factor: float) -> None:
         """Change zoom by `factor`, keeping the world point under
         (screen_x, screen_y) fixed on screen -- so scrolling over a spot on
-        the map zooms toward that spot rather than the window's center."""
-        new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, self.camera.zoom * factor))
+        the map zooms toward that spot rather than the window's center.
+
+        The floor is the current fit zoom (see _fit_zoom), not the fixed
+        MIN_ZOOM -- past it there's nothing left to reveal by zooming out
+        further, only blank space beyond the map's own edges, same
+        reasoning as web/js/render.js's own MIN_SCALE. Falls back to the
+        fixed MIN_ZOOM only if the board has no real extent yet."""
+        floor = self._fit_zoom(self.window.width, self.window.height) or MIN_ZOOM
+        new_zoom = max(floor, min(MAX_ZOOM, self.camera.zoom * factor))
         if new_zoom == self.camera.zoom:
+            return
+        if new_zoom <= floor:
+            # Landed on (or past) the zoom-out floor -- the whole map
+            # fits the window now, so re-center on the board exactly like
+            # _refit_zoom_to_window, regardless of where (screen_x,
+            # screen_y) was pinned. Without this, zooming out from a
+            # panned-off-center view would clamp to the floor zoom but
+            # leave position wherever the pin math landed it -- stuck
+            # off-center with no way back, since on_mouse_drag's own pan
+            # refuses to move anything once already at this same floor.
+            min_x, min_y, max_x, max_y = self._board_pixel_bounds
+            self.camera.zoom = floor
+            self.camera.position = ((min_x + max_x) / 2, (min_y + max_y) / 2)
             return
         world_before = self.camera.unproject((screen_x, screen_y))
         self.camera.zoom = new_zoom
@@ -2096,9 +2193,8 @@ class GameView(arcade.View):
         width = SCOREBOARD_WIDTH
         height = (
             SCOREBOARD_HEADER_HEIGHT
-            + SCOREBOARD_FLAG_ROW_HEIGHT
-            + SCOREBOARD_PADDING
-            + SCOREBOARD_LINE_HEIGHT * SCOREBOARD_ROWS
+            if self._scoreboard_collapsed
+            else SCOREBOARD_HEADER_HEIGHT + SCOREBOARD_PADDING + SCOREBOARD_LINE_HEIGHT * SCOREBOARD_ROWS
         )
         if self._scoreboard_pos is None:
             self._scoreboard_pos = (
@@ -2118,20 +2214,36 @@ class GameView(arcade.View):
     def _scoreboard_flag_rect(self) -> tuple[float, float, float, float]:
         """(left, bottom, width, height) of the clickable white-flag
         ("surrender") icon's own box, in screen space -- see
-        `_draw_scoreboard_flag`/`on_mouse_press`. Sits in the dedicated
-        row just below the header strip (`SCOREBOARD_FLAG_ROW_HEIGHT`),
-        left-aligned under roughly the "Sc" of the "Scoreboard" title
-        directly above it -- the user's own requested placement."""
+        `_draw_scoreboard_flag`/`on_mouse_press`. Lives in the header
+        strip itself, just right of the "Scoreboard" title -- the
+        user's own requested placement -- rather than a dedicated row of
+        its own, so it stays reachable even when collapsed. Only ever
+        depends on left/top (not height), so it's unaffected by
+        collapsed state."""
         left, bottom, _width, height = self._scoreboard_geometry()
         top = bottom + height
-        row_top = top - SCOREBOARD_HEADER_HEIGHT
-        row_bottom = row_top - SCOREBOARD_FLAG_ROW_HEIGHT
-        icon_left = left + SCOREBOARD_PADDING + 6
-        icon_bottom = row_bottom + (SCOREBOARD_FLAG_ROW_HEIGHT - SCOREBOARD_FLAG_SIZE) / 2
+        row_bottom = top - SCOREBOARD_HEADER_HEIGHT
+        icon_left = left + SCOREBOARD_FLAG_LEFT_OFFSET
+        icon_bottom = row_bottom + (SCOREBOARD_HEADER_HEIGHT - SCOREBOARD_FLAG_SIZE) / 2
         return icon_left, icon_bottom, SCOREBOARD_FLAG_SIZE, SCOREBOARD_FLAG_SIZE
 
     def _point_in_scoreboard_flag(self, screen_x: float, screen_y: float) -> bool:
         left, bottom, width, height = self._scoreboard_flag_rect()
+        return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
+
+    def _scoreboard_toggle_rect(self) -> tuple[float, float, float, float]:
+        """(left, bottom, width, height) of the collapse/expand button,
+        in the header strip's upper-right corner -- see
+        `_draw_scoreboard_toggle`/`on_mouse_press`."""
+        left, bottom, width, height = self._scoreboard_geometry()
+        top = bottom + height
+        row_bottom = top - SCOREBOARD_HEADER_HEIGHT
+        icon_left = left + width - SCOREBOARD_PADDING - SCOREBOARD_TOGGLE_SIZE
+        icon_bottom = row_bottom + (SCOREBOARD_HEADER_HEIGHT - SCOREBOARD_TOGGLE_SIZE) / 2
+        return icon_left, icon_bottom, SCOREBOARD_TOGGLE_SIZE, SCOREBOARD_TOGGLE_SIZE
+
+    def _point_in_scoreboard_toggle(self, screen_x: float, screen_y: float) -> bool:
+        left, bottom, width, height = self._scoreboard_toggle_rect()
         return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
 
     def _draw_scoreboard(self) -> None:
@@ -2158,10 +2270,14 @@ class GameView(arcade.View):
         self._scoreboard_title_text.y = top - SCOREBOARD_HEADER_HEIGHT / 2 - 5
         self._scoreboard_title_text.draw()
         self._draw_scoreboard_flag()
+        self._draw_scoreboard_toggle()
 
-        # Row 0, below the header strip and the flag row: the two
-        # players' own column headers.
-        header_row_top = top - SCOREBOARD_HEADER_HEIGHT - SCOREBOARD_FLAG_ROW_HEIGHT
+        if self._scoreboard_collapsed:
+            return
+
+        # Row 0, below the header strip: the two players' own column
+        # headers.
+        header_row_top = top - SCOREBOARD_HEADER_HEIGHT
         for col_text, cx in zip(self._scoreboard_column_texts, col_centers):
             col_text.x = cx
             col_text.y = header_row_top - SCOREBOARD_LINE_HEIGHT + 5
@@ -2211,6 +2327,25 @@ class GameView(arcade.View):
         ]
         arcade.draw_polygon_filled(flag_points, SCOREBOARD_FLAG_COLOR)
         arcade.draw_polygon_outline(flag_points, SCOREBOARD_FLAG_POLE_COLOR, 1)
+
+    def _draw_scoreboard_toggle(self) -> None:
+        """A small outlined box with a minus (collapse) or plus (expand)
+        glyph in the header strip's upper-right corner -- see
+        `_point_in_scoreboard_toggle`/`on_mouse_press`. Hand-drawn lines
+        rather than a text character, matching the flag's own
+        vector-drawn style."""
+        left, bottom, size, _size = self._scoreboard_toggle_rect()
+        mouse_x, mouse_y = self._mouse_screen_pos
+        if left <= mouse_x <= left + size and bottom <= mouse_y <= bottom + size:
+            arcade.draw_lbwh_rectangle_filled(
+                left - 3, bottom - 3, size + 6, size + 6, SCOREBOARD_FLAG_HOVER_BG_COLOR
+            )
+        arcade.draw_lbwh_rectangle_outline(left, bottom, size, size, SCOREBOARD_FLAG_POLE_COLOR, 1.5)
+        cx, cy = left + size / 2, bottom + size / 2
+        arm = size * 0.3
+        arcade.draw_line(cx - arm, cy, cx + arm, cy, SCOREBOARD_FLAG_POLE_COLOR, 1.5)
+        if self._scoreboard_collapsed:
+            arcade.draw_line(cx, cy - arm, cx, cy + arm, SCOREBOARD_FLAG_POLE_COLOR, 1.5)
 
     def _draw_game_over_overlay(self) -> None:
         winner_label = "Player A" if self.game_state.winner == PLAYER_A else "Player B"

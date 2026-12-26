@@ -216,6 +216,24 @@ def test_config_from_full_dict_round_trips_config_dict_through_json():
     assert config_from_full_dict(data) == game_state.config
 
 
+def test_config_from_full_dict_round_trips_fleet_and_production_by_player():
+    """Same round-trip as the test above, but specifically exercising the
+    per-player fleet/production overrides -- these nest ShipKind/PlayerId
+    keys one level deeper than `counts`/`build_order` do, so they need
+    their own JSON-safety handling in _config_dict, not just inherited
+    coverage from the plain-shared-sequence case."""
+    game_state = _small_game(
+        fleet_by_player={"a": {"battleship": 4}, "b": {"destroyer": 10}},
+        production_by_player={"a": {"build_order": ["battleship"]}, "b": {"build_order": ["destroyer"]}},
+    )
+    data = json.loads(json.dumps(config_dict(game_state)))
+    assert config_from_full_dict(data) == game_state.config
+    assert game_state.config.fleet.counts_by_player == {
+        PLAYER_A: {ShipKind.BATTLESHIP: 4},
+        PLAYER_B: {ShipKind.DESTROYER: 10},
+    }
+
+
 def test_game_state_from_initial_record_round_trips_through_json():
     game_state = _small_game()
     record = json.loads(json.dumps(initial_replay_record(game_state, seed=3)))

@@ -202,7 +202,7 @@ def test_matchup_score_carrier_bonus_does_not_apply_against_a_submerged_submarin
 def test_worth_a_tie_when_trading_up_in_value():
     board = _sea_board()
     cruiser = _ship(AxialCoord(0, 0), ShipKind.CRUISER, PLAYER_A, 1)  # cost 7
-    carrier = _ship(AxialCoord(1, 0), ShipKind.CARRIER, PLAYER_B, 2)  # cost 10
+    carrier = _ship(AxialCoord(1, 0), ShipKind.CARRIER, PLAYER_B, 2)  # cost 20
     gs = _game_state(board, [cruiser, carrier])
 
     assert worth_a_tie(cruiser, carrier, gs) is True
@@ -211,7 +211,7 @@ def test_worth_a_tie_when_trading_up_in_value():
 def test_not_worth_a_tie_when_trading_down_in_value():
     board = _sea_board()
     destroyer = _ship(AxialCoord(0, 0), ShipKind.DESTROYER, PLAYER_A, 1)  # cost 4
-    patrol_boat = _ship(AxialCoord(1, 0), ShipKind.PATROL_BOAT, PLAYER_B, 2)  # cost 1
+    patrol_boat = _ship(AxialCoord(1, 0), ShipKind.PATROL_BOAT, PLAYER_B, 2)  # cost 2
     gs = _game_state(board, [destroyer, patrol_boat])
 
     assert worth_a_tie(destroyer, patrol_boat, gs) is False

@@ -26,6 +26,32 @@ def test_fleet_counts_match_config_per_player():
         assert sum(1 for s in owned if s.kind == ShipKind.SUBMARINE) == 2
 
 
+def test_counts_by_player_override_replaces_the_shared_counts_for_that_side():
+    # An equal-cost matchup scenario: Player A gets only Battleships,
+    # Player B only Destroyers -- the shared `counts` (used here by
+    # neither side) must play no part in either fleet.
+    config = Config(
+        map=MapConfig(width=16, height=10, noise_scale=5.0),
+        ports=PortConfig(ports_per_player=2, min_port_spacing=2),
+        fleet=FleetConfig(
+            counts={ShipKind.SUBMARINE: 5},
+            counts_by_player={
+                PLAYER_A: {ShipKind.BATTLESHIP: 4},
+                PLAYER_B: {ShipKind.DESTROYER: 10},
+            },
+        ),
+    )
+    board = generate_map(config.map, config.ports, seed=3)
+    ships = place_initial_fleets(board, config, seed=3)
+
+    kinds_a = {s.kind for s in ships.values() if s.owner == PLAYER_A}
+    kinds_b = {s.kind for s in ships.values() if s.owner == PLAYER_B}
+    assert kinds_a == {ShipKind.BATTLESHIP}
+    assert kinds_b == {ShipKind.DESTROYER}
+    assert sum(1 for s in ships.values() if s.owner == PLAYER_A) == 4
+    assert sum(1 for s in ships.values() if s.owner == PLAYER_B) == 10
+
+
 def test_ships_start_on_occupiable_hexes():
     config = _small_config()
     board = generate_map(config.map, config.ports, seed=5)

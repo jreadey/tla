@@ -36,7 +36,7 @@ def test_run_production_does_nothing_with_an_empty_build_order():
 def test_run_production_spawns_the_first_kind_in_build_order_once_points_cover_its_cost():
     port = AxialCoord(0, 0)
     gs = _game_state(
-        _board_with_ports(port), points_per_turn=20, build_order=[ShipKind.PATROL_BOAT]  # cost 1
+        _board_with_ports(port), points_per_turn=20, build_order=[ShipKind.PATROL_BOAT]  # cost 2
     )
 
     run_production(gs, PLAYER_A)
@@ -83,6 +83,31 @@ def test_run_production_wraps_back_to_the_start_of_the_build_order():
         del gs.ships[new_id]
 
     assert kinds_built == [ShipKind.PATROL_BOAT, ShipKind.DESTROYER, ShipKind.PATROL_BOAT]
+
+
+def test_run_production_build_order_by_player_overrides_the_shared_sequence():
+    # A per-player override entirely replaces the shared build_order for
+    # that player's own ports, rather than merging with it -- e.g. an
+    # equal-cost matchup scenario where one side only ever builds
+    # Battleships and the other only Destroyers.
+    port_a, port_b = AxialCoord(0, 0), AxialCoord(2, 0)
+    production = ProductionConfig(
+        points_per_turn=20,
+        build_order=[ShipKind.PATROL_BOAT],  # the shared default, used by neither side here
+        build_order_by_player={
+            PLAYER_A: [ShipKind.BATTLESHIP],
+            PLAYER_B: [ShipKind.DESTROYER],
+        },
+    )
+    board = _board_with_ports(port_a, owner=PLAYER_A)
+    board.tiles[port_b] = Tile(coord=port_b, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B)
+    gs = GameState(config=Config(production=production), board=board, ships={})
+
+    run_production(gs, PLAYER_A)
+    run_production(gs, PLAYER_B)
+
+    kinds_by_owner = {s.owner: s.kind for s in gs.ships.values()}
+    assert kinds_by_owner == {PLAYER_A: ShipKind.BATTLESHIP, PLAYER_B: ShipKind.DESTROYER}
 
 
 def test_run_production_carries_leftover_points_to_the_next_build():
@@ -169,7 +194,7 @@ def test_run_production_banked_points_survive_a_friendly_occupant_leaving():
     resident = Ship(id=1, kind=ShipKind.BATTLESHIP, owner=PLAYER_A, position=port, current_hp=12)  # full HP
     gs.ships[1] = resident
 
-    run_production(gs, PLAYER_A)  # banks 10 points, well over patrol boat's cost of 1, but can't spawn -- occupied
+    run_production(gs, PLAYER_A)  # banks 10 points, well over patrol boat's cost of 2, but can't spawn -- occupied
     assert gs.ships.keys() == {1}
 
     del gs.ships[1]  # the resident sails out, freeing the hex
@@ -226,7 +251,7 @@ def test_run_production_repair_spans_multiple_turns():
 
 def test_run_production_repair_leftover_later_funds_a_new_ship():
     port = AxialCoord(0, 0)
-    gs = _game_state(_board_with_ports(port), points_per_turn=5, build_order=[ShipKind.PATROL_BOAT])  # cost 1
+    gs = _game_state(_board_with_ports(port), points_per_turn=5, build_order=[ShipKind.PATROL_BOAT])  # cost 2
     resident = Ship(id=1, kind=ShipKind.BATTLESHIP, owner=PLAYER_A, position=port, current_hp=11)  # missing 1
     gs.ships[1] = resident
 
@@ -235,7 +260,7 @@ def test_run_production_repair_leftover_later_funds_a_new_ship():
     assert gs.players[PLAYER_A].port_production[port].points == 4  # 1 spent healing, 4 banked
 
     del gs.ships[1]  # ship sails out, freeing the hex
-    run_production(gs, PLAYER_A)  # 4 banked + 5 new = 9, well over patrol boat's cost of 1
+    run_production(gs, PLAYER_A)  # 4 banked + 5 new = 9, well over patrol boat's cost of 2
 
     spawned = [s for s in gs.ships.values() if s.kind == ShipKind.PATROL_BOAT]
     assert len(spawned) == 1
@@ -444,11 +469,11 @@ def test_run_production_resumes_the_instant_the_count_drops_back_under_the_cap()
     assert len(gs.ships) == 1  # withheld, same as above
 
     del gs.ships[1001]  # that ship is lost -- back under the cap
-    run_production(gs, PLAYER_A)  # 20 banked + 20 new - 1 (patrol boat's cost) spends immediately
+    run_production(gs, PLAYER_A)  # 20 banked + 20 new - 2 (patrol boat's cost) spends immediately
 
     assert len(gs.ships) == 1
     progress = gs.players[PLAYER_A].port_production[port]
-    assert progress.points == 39
+    assert progress.points == 38
     assert progress.next_index == 1
 
 

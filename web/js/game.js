@@ -50,12 +50,29 @@ import {
   drawMessageBox,
   drawHelpOverlay,
   pointInPortPanel,
+  pointInPortPanelClose,
   drawPortPanel,
+  portPanelGeometry,
   drawHoverTooltip,
+  buttonBarIndexAt,
+  drawButtonBar,
+  drawVictoryBanner,
+  DEFAULT_PLAYER_LABELS,
 } from "./hud.js";
 import { play as playSound } from "./sound.js";
 
 const ZOOM_STEP = 1.1;
+
+// Experiment (user's own call, playtesting in progress -- easy to flip
+// back): whether a resize/orientation change re-fits the camera to
+// exactly show the whole map (true), or leaves the current pan/zoom
+// alone the way a plain window resize always used to (false). Manual
+// wheel-zoom and left-drag-pan (see the mousedown handler's own "nothing
+// grabbable here" fallback) are independent of this flag either way --
+// pan is already a no-op once the whole map fits on its own, via
+// camera.pan()'s own floor check, so the two compose correctly without
+// this flag needing to know about them at all.
+const SCALE_TO_WINDOW = true;
 
 const SHIP_ABBREVIATIONS = {
   battleship: "BB",
@@ -129,13 +146,26 @@ function shipTooltipLines(ship, shipStatsCfg) {
 // explicitly). `writeInitialRecord` is false only for the joining seat
 // (seat "b"): it didn't generate this game, so it has no "initial" of
 // its own to push -- the host already pushed the one both sides share.
+//
+// `playerNames` ({1: "...", 2: "..."}), when given, replaces the generic
+// "Player A"/"Player B" labels everywhere they'd otherwise show (status
+// bar, scoreboard header, turn report, victory banner) with real user
+// handles -- the Hugo-site lobby's own job to supply (it already owns
+// login/matchmaking/identity; see main.js's own playerAName/playerBName
+// URL params), not something looked up from here. Defaults to the
+// generic labels for solo-vs-AI play, where there's no second human
+// handle to show.
 export function startGame(
   engine,
   canvas,
   statusEl,
   game,
-  { supabaseSink = null, mySeat = null, writeInitialRecord = true } = {},
+  { supabaseSink = null, mySeat = null, writeInitialRecord = true, playerNames = DEFAULT_PLAYER_LABELS } = {},
 ) {
+  function playerLabel(playerId) {
+    return playerNames[playerId] ?? DEFAULT_PLAYER_LABELS[playerId] ?? String(playerId);
+  }
+
   const { gameState, turnManager, aiPolicy, seed } = game;
   let snap = snapshot(engine, gameState);
   const hexSize = snap.board.hex_pixel_size;
@@ -167,6 +197,15 @@ export function startGame(
 
   let drag = null; // {shipId, shipProxy, shipInfo, path: [[q,r], ...]}
   let panning = null; // {lastX, lastY}
+  // A ship "selected" by tapping it without dragging anywhere (see
+  // commitDrag's own no-op branch) -- by id, not position, so it still
+  // resolves correctly if the ship later moves. Exists only so the
+  // button bar's Submerge/Surface button has something to act on: unlike
+  // a mouse hover, tapping that button is itself a second, separate tap
+  // elsewhere on screen, by which point the ship is no longer "under the
+  // cursor" the way T's own keyboard shortcut assumes. See
+  // buttonBarSpec's own comment for the fallback-to-live-hover case.
+  let selectedShipForToggle = null; // ship id | null
   let battle = null; // {attackerProxy, defenderProxy, attackerInfo, defenderInfo, awaitingDecision, lastRound}
   let lastMouse = null; // {x, y} in canvas pixels
   let aiTurnIter = null; // PyProxy generator, non-null while draining
@@ -307,24 +346,29 @@ export function startGame(
       lostCounts: shipsLostTotal,
       hpTotals,
       flagHovered: lastMouse != null && scoreboard.pointInFlag(canvas, lastMouse.x, lastMouse.y),
+      toggleHovered: lastMouse != null && scoreboard.pointInToggle(canvas, lastMouse.x, lastMouse.y),
+      labels: { 1: playerLabel(1), 2: playerLabel(2) },
     });
     timer.draw(ctx, canvas, portPts());
     toasts.draw(ctx, canvas, scoreboard.geometry(canvas).top + scoreboard.height() + 10);
 
     if (selectedPort && !pendingTurnReport) {
       const progress = selectedPortProgress();
-      if (progress) drawPortPanel(ctx, canvas, progress);
+      if (progress) {
+        const closeHovered = lastMouse != null && pointInPortPanelClose(canvas, lastMouse.x, lastMouse.y);
+        drawPortPanel(ctx, canvas, progress, { closeHovered });
+      }
     }
 
     if (sunkMessage) {
       drawMessageBox(ctx, canvas, [sunkMessage], { bg: SUNK_BG, border: SUNK_BORDER });
     } else if (pendingSubContact) {
-      drawMessageBox(ctx, canvas, ["Submerged sub encountered!", "[Any key] Continue"], {
+      drawMessageBox(ctx, canvas, ["Submerged sub encountered!", "Tap Continue below, or press any key"], {
         bg: SUB_CONTACT_BG,
         border: SUB_CONTACT_BORDER,
       });
     } else if (pendingAttackMessage) {
-      drawMessageBox(ctx, canvas, [pendingAttackMessage, "[Any key] Continue"], {
+      drawMessageBox(ctx, canvas, [pendingAttackMessage, "Tap Continue below, or press any key"], {
         bg: ATTACK_BG,
         border: ATTACK_BORDER,
       });
@@ -332,7 +376,7 @@ export function startGame(
       drawMessageBox(
         ctx,
         canvas,
-        ["Surrender?", "[Y] Confirm    [Any other key] Cancel"],
+        ["Surrender?", "Confirm/Cancel below, or [Y]/any other key"],
         { bg: SURRENDER_BG, border: SURRENDER_BORDER },
       );
     } else if (pendingTurnReport) {
@@ -345,7 +389,7 @@ export function startGame(
         [
           `${shipLabel(battle.attackerInfo.kind, battle.attackerInfo.id)} vs ${shipLabel(battle.defenderInfo.kind, battle.defenderInfo.id)}`,
           `Round dealt ${r.damage_to_defender}, took ${r.damage_to_attacker}`,
-          "[Enter] Stay and Fight    [Esc] Retreat",
+          "Stay/Retreat below, or [Enter]/[Esc]",
         ],
         { bg: ATTACK_BG, border: ATTACK_BORDER },
       );
@@ -367,8 +411,19 @@ export function startGame(
       }
     }
 
+    if (snap.turn.winner != null) {
+      drawVictoryBanner(ctx, canvas, playerLabel(snap.turn.winner), rgb(PLAYER_COLORS[snap.turn.winner]));
+    }
+
     if (helpOpen) {
       drawHelpOverlay(ctx, canvas, helpPage, shipStatsCfg, combatCfg);
+    }
+
+    const barButtons = buttonBarSpec();
+    if (barButtons.length) {
+      const bottomOffset = buttonBarBottomOffset();
+      const hoveredIndex = lastMouse ? buttonBarIndexAt(canvas, barButtons, bottomOffset, lastMouse.x, lastMouse.y) : -1;
+      drawButtonBar(ctx, canvas, barButtons, { bottomOffset, hoveredIndex });
     }
   }
 
@@ -376,7 +431,7 @@ export function startGame(
     const lines = [`Turn ${pendingTurnReport.turnNumber} Report`];
     for (const player of [1, 2]) {
       const stats = pendingTurnReport.stats[player] ?? { hp_dealt: 0, hp_taken: 0, ships_lost: [] };
-      const label = player === 1 ? "Player A" : "Player B";
+      const label = playerLabel(player);
       lines.push(`${label}: dealt ${stats.hp_dealt} HP, took ${stats.hp_taken} HP`);
       lines.push(
         stats.ships_lost.length
@@ -384,17 +439,17 @@ export function startGame(
           : "  (no ships lost)",
       );
     }
-    lines.push("[Any key] Continue");
+    lines.push("Tap Continue below, or press any key");
     drawMessageBox(ctx, canvas, lines, { bg: SUNK_BG, border: SUNK_BORDER, width: 480 });
   }
 
   function updateStatus() {
     if (snap.turn.winner != null) {
-      const label = snap.turn.winner === 1 ? "Player A" : "Player B";
+      const label = playerLabel(snap.turn.winner);
       statusEl.textContent = `${label} wins! (Turn ${snap.turn.turn_number})`;
       return;
     }
-    const label = snap.turn.current_player === 1 ? "Player A" : "Player B";
+    const label = playerLabel(snap.turn.current_player);
     let text = `Turn ${snap.turn.turn_number} -- ${label}'s move    [Drag a ship] Move    [Esc] Cancel move    [Enter] End Movement    [T] Toggle hovered submarine    [Q] Surrender    [H] Help`;
     if (aiTurnIter) {
       text = `Turn ${snap.turn.turn_number} -- ${label} (AI) is thinking...`;
@@ -483,6 +538,90 @@ export function startGame(
     return { kind, points, cost: shipStatsCfg[kind].cost };
   }
 
+  // The bottom button bar's current content -- a touch-only device has no
+  // keyboard at all, so every keyboard-only action (T/Enter/Q/H) needs an
+  // on-screen equivalent, and two decisions (battle Stay-or-Retreat,
+  // surrender Confirm/Cancel) had NO tap equivalent whatsoever before this
+  // (a plain tap could only ever cancel a surrender confirm, never
+  // confirm it; a battle awaiting a round decision ignored taps
+  // entirely). Mirrors the keydown handler's own branch order exactly
+  // (helpOpen > pendingSurrender > sunk/attack/turn-report/sub-contact >
+  // battle > drag > winner/AI-turn/remote-turn > normal play), so the
+  // bar never offers an action the corresponding key itself wouldn't
+  // currently accept. Returns [] to hide the bar entirely (AI/remote
+  // turn in progress, or the game already has a winner) -- empty-handed
+  // waiting has nothing a button would do.
+  function buttonBarSpec() {
+    if (snap.turn.winner != null) return [];
+    if (helpOpen) {
+      return [
+        { label: helpPage === 0 ? "Units ›" : "‹ Controls", onPress: () => { helpPage = 1 - helpPage; redraw(); } },
+        { label: "Close", onPress: () => { helpOpen = false; redraw(); } },
+      ];
+    }
+    if (pendingSurrender) {
+      return [
+        { label: "Confirm Surrender", onPress: confirmSurrender },
+        { label: "Cancel", onPress: () => { pendingSurrender = false; redraw(); } },
+      ];
+    }
+    if (sunkMessage != null) {
+      return [{ label: "Continue", onPress: () => { sunkMessage = null; redraw(); } }];
+    }
+    if (pendingAttackHex != null) {
+      return [{ label: "Continue", onPress: () => { pendingAttackHex = null; pendingAttackMessage = null; redraw(); } }];
+    }
+    if (battle) {
+      if (!battle.awaitingDecision) return []; // mid-resolve, nothing to press yet
+      return [
+        { label: "Stay and Fight", onPress: () => { battle.awaitingDecision = false; resolveBattleRound(); } },
+        { label: "Retreat", onPress: concludeBattleByRetreat },
+      ];
+    }
+    if (drag) {
+      return [{ label: "Cancel Move", onPress: () => { cancelDrag(); redraw(); } }];
+    }
+    if (aiTurnIter || isRemoteTurnActive()) return [];
+    if (pendingTurnReport) {
+      return [{ label: "Continue", onPress: dismissTurnReport }];
+    }
+    if (pendingSubContact) {
+      return [{ label: "Continue", onPress: dismissSubContact }];
+    }
+    // Prefers the sticky tap-selection (see selectedShipForToggle) over
+    // live mouse hover -- reaching for this button is itself a second,
+    // separate click/tap elsewhere on screen, so by the time it's
+    // pressed the mouse (or the touch that's now gone) is no longer
+    // "over" the ship the way T's own keyboard shortcut assumes live
+    // hover for. Live hover is still checked as a fallback purely for a
+    // desktop mouse user who hasn't tapped-to-select anything yet but is
+    // currently hovering a submarine -- harmless, since a real touch tap
+    // always sets selectedShipForToggle and never leaves a stale hover
+    // behind the way a mouse can.
+    const selected = selectedShipForToggle != null ? snap.ships.find((s) => s.id === selectedShipForToggle) : null;
+    const hovered = selected ?? hoverTarget().ship;
+    const canToggleSub = hovered && hovered.owner === snap.turn.current_player && hovered.kind === "submarine";
+    return [
+      {
+        label: canToggleSub ? (hovered.surfaced ? "Submerge" : "Surface") : "Submerge/Surface",
+        onPress: canToggleSub ? () => toggleSubmarineAt(hovered.position[0], hovered.position[1]) : () => {},
+        disabled: !canToggleSub,
+      },
+      { label: "End Move", onPress: endMovementPhase },
+      { label: "Surrender", onPress: maybeOpenSurrenderConfirm },
+      { label: "Help", onPress: () => { helpOpen = true; redraw(); } },
+    ];
+  }
+
+  // Clears the port panel docked at the bottom of the screen instead of
+  // overlapping it -- both the button bar and the port panel gravitate
+  // to that same spot. Shared by redraw() (drawing) and the pointerdown
+  // handler (hit-testing), so they can never disagree about where the
+  // bar actually is.
+  function buttonBarBottomOffset() {
+    return selectedPort && !pendingTurnReport && selectedPortProgress() ? portPanelGeometry(canvas).height + 10 : 0;
+  }
+
   function cancelDrag() {
     if (!drag) return;
     drag.shipProxy.destroy();
@@ -520,6 +659,7 @@ export function startGame(
   function commitDrag() {
     const path = drag.path;
     if (path.length < 2) {
+      selectedShipForToggle = drag.shipInfo.id;
       cancelDrag();
       redraw();
       return;
@@ -647,6 +787,7 @@ export function startGame(
   }
 
   function reallyEndMovementPhase() {
+    selectedShipForToggle = null; // stale across a phase/turn change
     const hpBefore = new Map(snap.ships.map((s) => [s.id, s.hp]));
     turnManager.end_movement_phase();
     refresh();
@@ -829,9 +970,7 @@ export function startGame(
     refresh();
   }
 
-  function toggleSubmarineUnderCursor() {
-    if (!lastMouse) return;
-    const [q, r] = screenToHex(lastMouse.x, lastMouse.y);
+  function toggleSubmarineAt(q, r) {
     const shipData = findShipAt(snap.ships, q, r);
     if (!shipData || shipData.owner !== snap.turn.current_player || shipData.kind !== "submarine") {
       return;
@@ -850,10 +989,91 @@ export function startGame(
     refresh();
   }
 
+  // T key only -- derives the target hex from the live mouse position at
+  // keypress time. The button bar's own Submerge/Surface button can't
+  // use this: by the time its onPress runs, the tap that pressed the
+  // button has already moved lastMouse onto the button itself, so it
+  // captures the hovered ship's hex directly instead (see buttonBarSpec).
+  function toggleSubmarineUnderCursor() {
+    if (!lastMouse) return;
+    const [q, r] = screenToHex(lastMouse.x, lastMouse.y);
+    toggleSubmarineAt(q, r);
+  }
+
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  canvas.addEventListener("mousedown", (e) => {
+  // Pointer Events (not mouse-only) so touch/stylus drive the exact same
+  // ship-drag/pan/scoreboard-drag/timer-drag logic mouse input already
+  // does -- PointerEvent extends MouseEvent (same offsetX/offsetY/button
+  // semantics, button 0 for a touch's primary contact too), so the single-
+  // pointer branches below are an unmodified port of the old mousedown/
+  // mousemove/mouseup handlers, just reached via pointerdown/pointermove/
+  // pointerup. A second simultaneous pointer (pinch-to-zoom) is handled
+  // separately, layered on top: it preempts whatever the first pointer
+  // started, since placing a second finger means "zoom", not "keep
+  // dragging this ship/panel with the first finger". Each pointer is
+  // captured on the canvas (setPointerCapture) so a drag/pan continues to
+  // track correctly even if it strays outside the canvas's own bounds,
+  // which plain mouse events never could.
+  const activePointers = new Map(); // pointerId -> {x, y} in canvas pixels
+  let pinchDist = null; // last two-pointer distance, or null when not pinching
+
+  function pointerDistance() {
+    const pts = [...activePointers.values()];
+    if (pts.length < 2) return null;
+    return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+  }
+
+  function pointerMidpoint() {
+    const [a, b] = [...activePointers.values()];
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  }
+
+  function abandonSinglePointerGestures() {
+    scoreboardDrag = null;
+    timerDrag = null;
+    panning = null;
+    if (drag) cancelDrag();
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    // Capture failure is rare but real (e.g. a pointer that's already
+    // gone by the time this runs) -- must never abort the rest of this
+    // handler, which is what sets up our own gesture-tracking state.
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch (err) {
+      // ignore -- activePointers below is our own source of truth either way
+    }
+    activePointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+
+    if (activePointers.size >= 2) {
+      abandonSinglePointerGestures();
+      pinchDist = pointerDistance();
+      redraw();
+      return;
+    }
+
+    // Built from the hover state as it stood *before* this event (the
+    // same state the bar was last drawn with) -- built after updating
+    // lastMouse below, the Submerge/Surface button would always see
+    // itself as the "hovered" thing (this click's own position), never
+    // whatever ship was actually tapped beforehand.
+    const barButtons = buttonBarSpec();
+
     lastMouse = { x: e.offsetX, y: e.offsetY };
+
+    // Checked before everything else, including helpOpen's own "any tap
+    // closes" shortcut right below -- otherwise tapping the Units/Close
+    // buttons while help is open would just be swallowed as a generic
+    // dismiss-tap rather than reaching the button actually pressed.
+    if (barButtons.length) {
+      const idx = buttonBarIndexAt(canvas, barButtons, buttonBarBottomOffset(), e.offsetX, e.offsetY);
+      if (idx >= 0) {
+        barButtons[idx].onPress();
+        return;
+      }
+    }
 
     if (helpOpen) {
       helpOpen = false;
@@ -864,6 +1084,11 @@ export function startGame(
       maybeOpenSurrenderConfirm();
       return;
     }
+    if (e.button === 0 && scoreboard.pointInToggle(canvas, e.offsetX, e.offsetY)) {
+      scoreboard.toggle();
+      redraw();
+      return;
+    }
     if (e.button === 0 && scoreboard.pointIn(canvas, e.offsetX, e.offsetY)) {
       const g = scoreboard.geometry(canvas);
       scoreboardDrag = { offsetX: e.offsetX - g.left, offsetY: e.offsetY - g.top };
@@ -872,10 +1097,6 @@ export function startGame(
     if (e.button === 0 && timer.remaining != null && timer.pointIn(canvas, portPts(), e.offsetX, e.offsetY)) {
       const g = timer.geometry(canvas, portPts());
       timerDrag = { offsetX: e.offsetX - g.left, offsetY: e.offsetY - g.top };
-      return;
-    }
-    if (e.button === 2) {
-      panning = { lastX: e.offsetX, lastY: e.offsetY };
       return;
     }
     if (e.button !== 0) return;
@@ -906,6 +1127,11 @@ export function startGame(
       return;
     }
     if (battle || drag) return;
+    if (selectedPort && pointInPortPanelClose(canvas, e.offsetX, e.offsetY)) {
+      selectedPort = null;
+      redraw();
+      return;
+    }
     if (selectedPort && pointInPortPanel(canvas, e.offsetX, e.offsetY)) return;
 
     const [q, r] = screenToHex(e.offsetX, e.offsetY);
@@ -922,10 +1148,33 @@ export function startGame(
     if (tile && tile.is_port && portOwner === snap.turn.current_player) {
       selectedPort = selectedPort && selectedPort[0] === q && selectedPort[1] === r ? null : [q, r];
       redraw();
+      return;
     }
+    // Nothing grabbable here (no ship of this player's own with movement
+    // left, no friendly port to open) -- left-drag (or a single touch)
+    // pans instead. Only the left/primary button, since a right-button
+    // drag is awkward on a Mac trackpad; camera.pan() itself is already a
+    // no-op once the whole map already fits the window, so this
+    // harmlessly does nothing until the player has actually zoomed in.
+    panning = { lastX: e.offsetX, lastY: e.offsetY };
   });
 
-  canvas.addEventListener("mousemove", (e) => {
+  canvas.addEventListener("pointermove", (e) => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+    }
+
+    if (activePointers.size >= 2) {
+      const dist = pointerDistance();
+      const mid = pointerMidpoint();
+      if (pinchDist != null && dist != null) {
+        camera.zoomAt(mid.x, mid.y, dist / pinchDist);
+      }
+      pinchDist = dist;
+      redraw();
+      return;
+    }
+
     lastMouse = { x: e.offsetX, y: e.offsetY };
     if (scoreboardDrag) {
       scoreboard.pos = { left: e.offsetX - scoreboardDrag.offsetX, top: e.offsetY - scoreboardDrag.offsetY };
@@ -952,7 +1201,24 @@ export function startGame(
     }
   });
 
-  canvas.addEventListener("mouseup", (e) => {
+  // A pointer lifting normally (finger/stylus/mouse-button released) --
+  // commits whatever single-pointer gesture was in progress, same as the
+  // old mouseup. While a pinch was active (>=2 pointers right before this
+  // one lifts), one finger coming up just narrows the pinch back toward a
+  // single remaining pointer rather than resuming a drag/pan with it --
+  // abandonSinglePointerGestures() already cleared those when the pinch
+  // started, and starting a new one requires a fresh pointerdown.
+  function onPointerUp(e) {
+    const wasPinching = activePointers.size >= 2;
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) pinchDist = null;
+    // lastMouse deliberately stays put after a touch ends (unlike a real
+    // mouse, which keeps sending hover updates) -- it's what lets the
+    // button bar's Submerge/Surface button target whatever ship the
+    // player just tapped, and a lingering tooltip for the last tap is a
+    // reasonable "tap to inspect" affordance on touch anyway.
+    if (wasPinching || activePointers.size >= 1) return;
+
     if (scoreboardDrag) {
       scoreboardDrag = null;
       return;
@@ -961,12 +1227,27 @@ export function startGame(
       timerDrag = null;
       return;
     }
-    if (e.button === 2) {
+    if (e.button !== 0) return;
+    if (panning) {
       panning = null;
       return;
     }
-    if (e.button !== 0) return;
     if (drag) commitDrag();
+  }
+  canvas.addEventListener("pointerup", onPointerUp);
+
+  // The browser aborting a gesture outright (e.g. an OS-level interrupt
+  // mid-touch) -- unlike a normal release, never commit a drag from
+  // whatever hex it happened to be over when cancelled; just abandon it,
+  // same as pressing Escape.
+  canvas.addEventListener("pointercancel", (e) => {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) pinchDist = null;
+    scoreboardDrag = null;
+    timerDrag = null;
+    panning = null;
+    if (drag) cancelDrag();
+    redraw();
   });
 
   canvas.addEventListener("wheel", (e) => {
@@ -1044,7 +1325,13 @@ export function startGame(
     }
   });
 
-  window.addEventListener("resize", () => redraw());
+  window.addEventListener("resize", () => {
+    // main.js's own resize listener (registered before startGame is ever
+    // called, so it always runs first) already updated canvas.width/
+    // height by this point -- refit() reads those live.
+    if (SCALE_TO_WINDOW) camera.refit();
+    redraw();
+  });
 
   // Continuous loop for time-based state (toast fade, timer countdown) --
   // everything else still redraws immediately on its own triggering
