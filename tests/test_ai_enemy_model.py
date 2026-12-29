@@ -73,6 +73,7 @@ def _battle_entry(defender_id, defender_kind, hp_after, sunk, hex_=AxialCoord(5,
     return BattleLogEntry(
         attacker_id=1, attacker_kind=ShipKind.BATTLESHIP, attacker_owner=PLAYER_A,
         defender_id=defender_id, defender_kind=defender_kind, defender_owner=PLAYER_B,
+        attacker_display_number=1, defender_display_number=defender_id,
         battle_hex=hex_, damage_to_defender=4, damage_to_attacker=3,
         attacker_carrier_bonus=0, defender_carrier_bonus=0,
         defender_hp_after=hp_after, attacker_hp_after=9, defender_sunk=sunk, attacker_sunk=False,

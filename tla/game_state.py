@@ -23,31 +23,51 @@ class TurnPhase(Enum):
 
 @dataclass
 class PortProduction:
-    """One port's own progress through `ProductionConfig.build_order` (its
-    position in that fixed, shared sequence -- there is no player choice of
-    what to build, see tla.production) and the points banked toward the
-    kind currently at that position. Points persist even while the port is
-    occupied by a friendly ship and can't spawn -- see
-    tla.production.run_production -- but both are wiped the instant an
-    enemy ship occupies the port, resetting the sequence to the start for
-    whoever controls it next; see tla.production.handle_port_capture.
+    """One port's own dry-dock state: `current_choice` is the ship kind
+    its dock is currently building (`None` if the dock is free -- nothing
+    chosen yet, see `tla.production.choose_production`/
+    `eligible_ports_for_choice`), and `points` is what's banked toward it
+    -- capped at a single turn's worth while `current_choice` is `None`,
+    uncapped once something's chosen; see `tla.production.run_production`.
+    `next_index` is unrelated to a human's own choice -- it was the
+    AI/default's own cursor into a round-robin `ProductionConfig.
+    build_order`; `auto_choose_production` now picks each kind at random
+    (weighted so every kind gets roughly the same total points spent on
+    it over time, not roughly the same number of picks -- see that
+    function's own docstring), so this is never read or advanced any
+    more. Left in place (always 0 from here on) purely so existing
+    on-disk replay JSON and serialization code that already expects this
+    key keep working unchanged.
+
+    Both fields persist even while the port is occupied by a friendly
+    ship and can't spawn, but are wiped the instant an enemy ship occupies
+    the port, resetting to a fresh, undecided dry dock for whoever
+    controls it next; see tla.production.handle_port_capture.
 
     If the occupying friendly ship is damaged, `points` gets spent on
     repairing it (1 point per HP) before anything else, same pool as
-    everything above -- a damaged ship arriving can eat into points
-    already banked toward this port's next ship; see
-    tla.production.run_production."""
+    everything above, pre-empting `current_choice` for the turn without
+    losing it -- see tla.production.run_production."""
 
     next_index: int = 0
     points: int = 0
+    current_choice: ShipKind | None = None
 
 
 @dataclass
 class PlayerState:
-    # Each of the player's ports keeps its own queue -- see PortProduction
-    # and tla.production. A port with no entry here has never had anything
-    # queued (equivalent to an empty queue).
+    # Each of the player's ports keeps its own dry-dock state -- see
+    # PortProduction and tla.production. A port with no entry here has
+    # never had anything happen at it (equivalent to a fresh, idle dock).
     port_production: dict[AxialCoord, PortProduction] = field(default_factory=dict)
+
+
+def _default_next_display_number() -> dict[tuple[PlayerId, ShipKind], int]:
+    """Starting value for every (owner, kind) pair's own UI callsign
+    counter (see `Ship.display_number`) -- 1 for Player A, 2 for Player
+    B, same parity as `GameState.next_ship_id`'s own default, just one
+    counter per ship kind instead of one shared across all of them."""
+    return {(player, kind): (1 if player == PLAYER_A else 2) for player in (PLAYER_A, PLAYER_B) for kind in ShipKind}
 
 
 @dataclass
@@ -95,6 +115,14 @@ class BattleLogEntry:
     defender_id: int
     defender_kind: ShipKind
     defender_owner: PlayerId
+    # Each ship's own UI callsign number (see `Ship.display_number`),
+    # captured at the moment of the round -- a sunk ship is deleted from
+    # `GameState.ships` right after (see `tla.battle.apply_battle_
+    # outcome`), so a later reader (a toast drawn from this same entry,
+    # or a replay review) can't look it back up by id the way it still
+    # can for `attacker_kind`/`defender_kind`.
+    attacker_display_number: int
+    defender_display_number: int
     battle_hex: AxialCoord
     damage_to_defender: int
     damage_to_attacker: int
@@ -152,6 +180,12 @@ class GameState:
     # you its side at a glance (e.g. in a hex-grid printout or a replay
     # log) without needing to cross-reference `owner`.
     next_ship_id: dict[PlayerId, int] = field(default_factory=lambda: {PLAYER_A: 1, PLAYER_B: 2})
+    # One counter per (owner, kind) pair, for that ship's own UI callsign
+    # number (e.g. "BB1") -- see `Ship.display_number`. Separate from
+    # next_ship_id above because the callsign numbers itself per kind
+    # (Player A's battleships and carriers each start their own count at
+    # 1), while `id` is one shared counter across every kind.
+    next_display_number: dict[tuple[PlayerId, ShipKind], int] = field(default_factory=_default_next_display_number)
     winner: PlayerId | None = None
     turn_stats: dict[PlayerId, TurnStats] = field(
         default_factory=lambda: {PLAYER_A: TurnStats(), PLAYER_B: TurnStats()}
@@ -213,8 +247,34 @@ def next_ship_id_after(ships: dict[int, Ship]) -> dict[PlayerId, int]:
     }
 
 
+def next_display_number_after(ships: dict[int, Ship]) -> dict[tuple[PlayerId, ShipKind], int]:
+    """`next_ship_id_after`'s own counterpart for `Ship.display_number` --
+    each (owner, kind) pair's next callsign number continues on from its
+    own highest existing ship's `display_number` (or that pair's
+    `_default_next_display_number` start, if it has no ships of that
+    kind at all). Same "fresh fleet, no production yet" caveat as
+    `next_ship_id_after`."""
+    defaults = _default_next_display_number()
+    return {
+        (player, kind): max(
+            (s.display_number for s in ships.values() if s.owner == player and s.kind == kind),
+            default=defaults[(player, kind)] - 2,
+        )
+        + 2
+        for player in (PLAYER_A, PLAYER_B)
+        for kind in ShipKind
+    }
+
+
 def new_game(config: Config, seed: int) -> GameState:
     board = generate_map(config.map, config.ports, seed=seed)
     ships = place_initial_fleets(board, config, seed)
     next_ship_id = next_ship_id_after(ships)
-    return GameState(config=config, board=board, ships=ships, next_ship_id=next_ship_id)
+    next_display_number = next_display_number_after(ships)
+    return GameState(
+        config=config,
+        board=board,
+        ships=ships,
+        next_ship_id=next_ship_id,
+        next_display_number=next_display_number,
+    )

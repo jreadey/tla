@@ -1,0 +1,36 @@
+{
+  "map": {
+    "width": 22,
+    "height": 14,
+    "noise_scale": 6.0,
+    "sea_level": 0.15,
+    "max_generation_attempts": 300
+  },
+  "ports": {
+    "ports_per_player": 3,
+    "min_port_spacing": 2
+  },
+  "production": {
+    "build_order": ["battleship", "patrol_boat", "destroyer", "carrier", "submarine", "cruiser"],
+    "points_per_turn": 2
+  },
+  "fleet": {
+    "battleship": 1,
+    "carrier": 1,
+    "cruiser": 1,
+    "destroyer": 1,
+    "submarine": 1,
+    "patrol_boat": 1
+  },
+  "ai": {
+    "task_force_max_size": 6,
+    "task_force_gather_radius": 8,
+    "task_force_max_separation": 4,
+    "carrier_scouting_enabled": true,
+    "carrier_formation_optimization_enabled": true,
+    "carrier_screen_enabled": true
+  },
+  "training": { 
+    "enabled": true 
+  }
+}

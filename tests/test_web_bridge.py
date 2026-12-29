@@ -1,8 +1,9 @@
 import json
 
 from tla.config import Config
-from tla.game_state import new_game
+from tla.game_state import PortProduction, new_game
 from tla.hexgrid import AxialCoord
+from tla.production import choose_production
 from tla.ship import ShipKind
 from tla.tile import PLAYER_A, PLAYER_B
 from tla.replay import final_record, half_turn_record, initial_record
@@ -52,7 +53,16 @@ def test_ships_dict_is_json_safe_and_matches_ship_count():
     json.dumps(data)
     assert len(data) == len(game_state.ships)
     ship = data[0]
-    assert set(ship) == {"id", "kind", "owner", "position", "hp", "surfaced", "movement_remaining"}
+    assert set(ship) == {
+        "id",
+        "kind",
+        "owner",
+        "position",
+        "hp",
+        "surfaced",
+        "movement_remaining",
+        "display_number",
+    }
 
 
 def test_turn_dict_is_json_safe_and_reflects_initial_state():
@@ -65,21 +75,35 @@ def test_turn_dict_is_json_safe_and_reflects_initial_state():
     assert len(data["ports"]) == sum(1 for t in game_state.board.tiles.values() if t.is_port)
     assert data["turn_stats"]["1"]["hp_dealt"] == 0
     assert data["battle_log"] == []
-    assert isinstance(data["port_production"], dict)
+    assert len(data["port_status"]) == len(data["ports"])  # every port, not just the mover's
 
 
-def test_turn_dict_port_production_is_keyed_by_qr_string():
+def test_turn_dict_port_status_is_keyed_by_qr_string_and_covers_either_side():
+    # Covers both a port the current mover controls (fresh, idle dock) and
+    # one the *other* player controls (building something) -- turn_dict's
+    # own "every port, friendly or enemy" spy contract (see tla.production.
+    # port_status).
     game_state = _small_game()
-    port_coord = next(c for c, t in game_state.board.tiles.items() if t.is_port)
-    from tla.game_state import PortProduction
+    port_coords = [c for c, t in game_state.board.tiles.items() if t.is_port]
+    own_port = next(c for c in port_coords if game_state.board.get_tile(c).port_owner == game_state.current_player)
+    enemy_port = next(c for c in port_coords if game_state.board.get_tile(c).port_owner != game_state.current_player)
 
-    game_state.players[game_state.current_player].port_production[port_coord] = PortProduction(
-        next_index=2, points=3
-    )
+    from tla.production import choose_production
+
+    other_player = PLAYER_B if game_state.current_player == PLAYER_A else PLAYER_A
+    choose_production(game_state, other_player, enemy_port, ShipKind.DESTROYER)
+
     data = turn_dict(game_state)
     json.dumps(data)
-    key = f"{port_coord.q},{port_coord.r}"
-    assert data["port_production"][key] == {"next_index": 2, "points": 3}
+
+    own_status = data["port_status"][f"{own_port.q},{own_port.r}"]
+    assert own_status["controller"] == game_state.current_player
+    assert own_status["building"] is None
+
+    enemy_status = data["port_status"][f"{enemy_port.q},{enemy_port.r}"]
+    assert enemy_status["controller"] == other_player
+    assert enemy_status["building"] == "destroyer"
+    assert enemy_status["building_cost"] == 4
 
 
 def test_config_dict_is_json_safe_and_exposes_player_kinds_and_pacing():
@@ -139,6 +163,8 @@ def test_new_game_payload_is_json_safe_and_matches_a_direct_new_game():
     assert payload["board"] == board_dict(direct)
     assert payload["ships"] == ships_dict(direct)
     assert payload["next_ship_id"] == {str(p): sid for p, sid in direct.next_ship_id.items()}
+    assert payload["next_display_number"]["1"]["battleship"] == direct.next_display_number[(PLAYER_A, ShipKind.BATTLESHIP)]
+    assert payload["next_display_number"]["2"]["battleship"] == direct.next_display_number[(PLAYER_B, ShipKind.BATTLESHIP)]
     assert payload["seed"] == 1
 
 
@@ -159,7 +185,9 @@ def test_game_state_from_dict_round_trips_new_game_payload():
     config = _small_config()
     direct = new_game(config, seed=1)
     payload = new_game_payload(config, seed=1)
-    rebuilt = game_state_from_dict(config, payload["board"], payload["ships"], payload["next_ship_id"])
+    rebuilt = game_state_from_dict(
+        config, payload["board"], payload["ships"], payload["next_ship_id"], payload["next_display_number"]
+    )
 
     assert rebuilt.board.width == direct.board.width
     assert rebuilt.board.height == direct.board.height
@@ -181,8 +209,10 @@ def test_game_state_from_dict_round_trips_new_game_payload():
         assert rebuilt_ship.current_hp == ship.current_hp
         assert rebuilt_ship.surfaced == ship.surfaced
         assert rebuilt_ship.movement_remaining == ship.movement_remaining
+        assert rebuilt_ship.display_number == ship.display_number
 
     assert rebuilt.next_ship_id == direct.next_ship_id
+    assert rebuilt.next_display_number == direct.next_display_number
     # Everything else is a fresh GameState's own default, same as a real
     # new_game() -- not part of the payload at all.
     assert rebuilt.current_player == direct.current_player
@@ -197,7 +227,9 @@ def test_game_state_from_dict_result_is_actually_playable():
     rest of the engine, not just a lookalike."""
     config = _small_config()
     payload = new_game_payload(config, seed=1)
-    game_state = game_state_from_dict(config, payload["board"], payload["ships"], payload["next_ship_id"])
+    game_state = game_state_from_dict(
+        config, payload["board"], payload["ships"], payload["next_ship_id"], payload["next_display_number"]
+    )
 
     from tla.movement import reachable_hexes
 
@@ -234,6 +266,13 @@ def test_config_from_full_dict_round_trips_fleet_and_production_by_player():
     }
 
 
+def test_config_from_full_dict_round_trips_training_mode_enabled():
+    game_state = _small_game(training={"enabled": True})
+    data = json.loads(json.dumps(config_dict(game_state)))
+    assert config_from_full_dict(data) == game_state.config
+    assert game_state.config.training.enabled is True
+
+
 def test_game_state_from_initial_record_round_trips_through_json():
     game_state = _small_game()
     record = json.loads(json.dumps(initial_replay_record(game_state, seed=3)))
@@ -258,8 +297,10 @@ def test_game_state_from_initial_record_round_trips_through_json():
         assert rebuilt_ship.current_hp == ship.current_hp
         assert rebuilt_ship.surfaced == ship.surfaced
         assert rebuilt_ship.movement_remaining == ship.movement_remaining
+        assert rebuilt_ship.display_number == ship.display_number
 
     assert rebuilt.next_ship_id == game_state.next_ship_id
+    assert rebuilt.next_display_number == game_state.next_display_number
     assert rebuilt.current_player == game_state.current_player
     assert rebuilt.phase == game_state.phase
     assert rebuilt.turn_number == 1
@@ -334,7 +375,9 @@ def test_apply_remote_record_keeps_two_independent_game_states_in_lockstep():
         assert remote_ship.position == host_ship.position
         assert remote_ship.current_hp == host_ship.current_hp
         assert remote_ship.movement_remaining == host_ship.movement_remaining
+        assert remote_ship.display_number == host_ship.display_number
     assert remote.next_ship_id == host.next_ship_id
+    assert remote.next_display_number == host.next_display_number
     for coord, tile in host.board.tiles.items():
         if tile.is_port:
             assert remote.board.tiles[coord].port_owner == tile.port_owner
@@ -354,6 +397,54 @@ def test_apply_remote_record_keeps_two_independent_game_states_in_lockstep():
     assert remote2.battle_log[0].attacker_id == attacker.id
     assert remote2.battle_log[0].defender_id == defender.id
     assert len(remote2.move_log) == len(half_turn["move_log"]) > 0
+
+
+def test_apply_remote_record_syncs_a_human_players_production_choice():
+    """A human player's own choose_production pick has no deterministic
+    rotation for the other seat to derive the way an AI's
+    auto_choose_production always would -- this is the one genuinely
+    new piece of information Phase 4 has to transmit (points/next_index
+    stay naturally in sync once current_choice does, since
+    run_production itself is deterministic -- see apply_remote_record's
+    own docstring)."""
+    host = _small_game()
+    record = json.loads(json.dumps(initial_replay_record(host, seed=9)))
+    remote = game_state_from_initial_record(record)
+
+    port = next(
+        coord for coord, tile in host.board.tiles.items() if tile.is_port and tile.port_display_owner == PLAYER_A
+    )
+    choose_production(host, PLAYER_A, port, ShipKind.DESTROYER)
+
+    half_turn = json.loads(json.dumps(half_turn_replay_record(host)))
+    apply_remote_record(remote, half_turn)
+
+    remote_production = remote.players[PLAYER_A].port_production[port]
+    host_production = host.players[PLAYER_A].port_production[port]
+    assert remote_production.current_choice == ShipKind.DESTROYER
+    assert remote_production.points == host_production.points
+    assert remote_production.next_index == host_production.next_index
+
+
+def test_apply_remote_record_replaces_rather_than_merges_port_production():
+    """A port recapture pops the previous controller's own dry-dock
+    state outright (see tla.production.handle_port_capture) -- the
+    remote seat must see a stale pick actually disappear once synced,
+    not keep it merged in underneath whatever the host's own dump (here,
+    empty) says."""
+    host = _small_game()
+    record = json.loads(json.dumps(initial_replay_record(host, seed=3)))
+    remote = game_state_from_initial_record(record)
+
+    port = next(
+        coord for coord, tile in host.board.tiles.items() if tile.is_port and tile.port_display_owner == PLAYER_A
+    )
+    remote.players[PLAYER_A].port_production[port] = PortProduction(points=99, current_choice=ShipKind.BATTLESHIP)
+
+    half_turn = json.loads(json.dumps(half_turn_replay_record(host)))  # host never touched this port
+    apply_remote_record(remote, half_turn)
+
+    assert port not in remote.players[PLAYER_A].port_production
 
 
 def test_apply_remote_record_sets_winner_from_a_final_record():

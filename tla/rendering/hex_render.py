@@ -1,4 +1,4 @@
-"""Hex/board drawing, plus the coastline contour overlay (flat-top orientation)."""
+"""Hex/board drawing (flat-top orientation)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from typing import Iterable
 import arcade
 
 from tla.board import Board
-from tla.elevation import Segment
 from tla.hexgrid import AxialCoord, axial_to_pixel
 from tla.rendering.ship_glyphs import draw_ship_glyph
 from tla.ship import Ship, ShipKind
@@ -53,8 +52,6 @@ PORT_COLORS = {player: _lighten(color, 0.55) for player, color in PLAYER_COLORS.
 # How much a hex currently within the active player's fog-of-war vision is
 # lightened, so the extent of their vision reads at a glance.
 FOW_VISIBLE_LIGHTEN_AMOUNT = 0.3
-CONTOUR_COLOR = (20, 20, 20, 200)
-CONTOUR_WIDTH = 2.0
 # Background hint of a ship's total range while dragging out a move (subtle
 # -- the drawn path itself, not this, is what actually gets committed).
 RANGE_PREVIEW_COLOR = (255, 255, 255, 55)
@@ -209,17 +206,3 @@ def draw_explosion(
         for i, r in enumerate(radii)
     ]
     arcade.draw_polygon_filled(points, color)
-
-
-def draw_contour(segments: list[Segment]) -> None:
-    """Draw precomputed coastline segments (see tla.elevation.marching_squares_segments).
-
-    Draws in raw world space -- an active camera handles panning/viewport.
-    """
-    if not segments:
-        return
-    points: list[tuple[float, float]] = []
-    for (x0, y0), (x1, y1) in segments:
-        points.append((x0, y0))
-        points.append((x1, y1))
-    arcade.draw_lines(points, CONTOUR_COLOR, CONTOUR_WIDTH)

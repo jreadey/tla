@@ -32,15 +32,27 @@ import {
   ATTACK_BORDER,
   SURRENDER_BG,
   SURRENDER_BORDER,
+  TOAST_BG,
+  TOAST_BORDER,
   EXPLOSION_SECONDS,
   EXPLOSION_POINTS,
   EXPLOSION_MIN_RADIUS_FRACTION,
   EXPLOSION_MAX_RADIUS_FRACTION,
   SUNK_MARK_FADE_PER_TURN,
   PLAYER_COLORS,
+  REMOTE_WAIT_DIM_COLOR,
   rgb,
 } from "./colors.js";
-import { snapshot, configSnapshot, buildPath, shipAt, toPlainJs, applyRemoteRecord } from "./engine.js";
+import {
+  snapshot,
+  configSnapshot,
+  buildPath,
+  shipAt,
+  toPlainJs,
+  applyRemoteRecord,
+  choosePortProduction,
+  autoChooseProduction,
+} from "./engine.js";
 import { subscribeToGameEvents } from "./spectate.js";
 import {
   Scoreboard,
@@ -49,11 +61,17 @@ import {
   portScreenPoints,
   drawMessageBox,
   drawHelpOverlay,
+  drawIntroOverlay,
+  drawShipDetailsOverlay,
+  SHIP_DETAILS_VISIBLE_ROWS,
+  SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH,
   pointInPortPanel,
   pointInPortPanelClose,
   drawPortPanel,
   portPanelGeometry,
   drawHoverTooltip,
+  TOOLTIP_PADDING,
+  TOOLTIP_FONT,
   buttonBarIndexAt,
   drawButtonBar,
   drawVictoryBanner,
@@ -83,8 +101,17 @@ const SHIP_ABBREVIATIONS = {
   patrol_boat: "PB",
 };
 
-function shipLabel(kind, id) {
-  return `${SHIP_ABBREVIATIONS[kind] ?? "??"}${id}`;
+// Every buildable kind, in the order the end-of-movement production
+// picker offers them -- mirrors desktop's PRODUCTION_PICKER_KINDS.
+const PRODUCTION_PICKER_KINDS = Object.keys(SHIP_ABBREVIATIONS);
+
+// `displayNumber` (see tla.ship.Ship.display_number / the ship dict's own
+// "display_number" field) counts separately per (owner, kind) pair --
+// Player A's battleships are 1, 3, 5... and Player B's are 2, 4, 6...,
+// independently of every other kind -- not the ship's own globally-unique
+// "id". Mirrors the desktop's own _label_for.
+function shipLabel(kind, displayNumber) {
+  return `${SHIP_ABBREVIATIONS[kind] ?? "??"}${displayNumber}`;
 }
 
 function findShipAt(ships, q, r) {
@@ -108,12 +135,202 @@ function shipTooltipLines(ship, shipStatsCfg) {
       ? stats.movement_submerged
       : stats.movement;
   const lines = [
-    SHIP_KIND_NAMES[ship.kind] ?? ship.kind,
+    `${SHIP_KIND_NAMES[ship.kind] ?? ship.kind} - ${shipLabel(ship.kind, ship.display_number)}`,
     `Movement: ${ship.movement_remaining}/${maxMovement}`,
     `HP: ${ship.hp}/${stats.hp}`,
     `Damage: ${stats.damage}`,
   ];
   lines.push(ship.kind === "submarine" ? (ship.surfaced ? "Surfaced" : "Submerged") : `ASW: ${stats.asw}`);
+  return lines;
+}
+
+// Training mode only (cfg.training.enabled) -- a plain-language, one-
+// paragraph explanation appended under the normal tooltip, wrapped to
+// fit the widened box (see TRAINING_TOOLTIP_WIDTH/wrapTooltipText).
+// Pulled from this ship's own live stats, not hardcoded numbers, so it
+// stays accurate even under a custom ship_stats config.
+const TRAINING_TOOLTIP_WIDTH = 260;
+const NEUTRAL_TOOLTIP_BAR_COLOR = "rgb(150, 150, 150)";
+
+function trainingShipExplanation(ship, shipStatsCfg, fowCfg) {
+  const stats = shipStatsCfg[ship.kind];
+  switch (ship.kind) {
+    case "submarine": {
+      const bbDamage = shipStatsCfg.battleship.damage;
+      const punch = stats.damage === bbDamage ? "same as a battleship" : `${stats.damage} attack`;
+      return (
+        `Must surface or submerge at the start of its move, before it spends any movement -- moves ` +
+        `${stats.movement} hexes surfaced, only ${stats.movement_submerged} submerged, but hidden from ` +
+        `the enemy while submerged until it attacks or is attacked. A heavy hitter either way (${punch}), ` +
+        "and especially dangerous submerged against a battleship or carrier -- their own ASW is too " +
+        "weak to fight back at full strength."
+      );
+    }
+    case "battleship":
+      return (
+        `Heavy hitter: ${stats.damage} attack and ${stats.hp} HP, but slow (moves ${stats.movement}) and ` +
+        `costs ${stats.cost} production. Only ASW ${stats.asw}, so it's an easy target for a submerged submarine.`
+      );
+    case "carrier": {
+      let text =
+        `Boosts nearby friendly ships' attack in battle. ${stats.hp} HP, moves ${stats.movement}. Only ` +
+        `ASW ${stats.asw}, so it's vulnerable to a submerged submarine -- best kept behind other ships ` +
+        "that do the actual fighting.";
+      if (fowCfg.enabled) {
+        text +=
+          " Spots enemy ships (other than a submerged submarine) from " +
+          `${fowCfg.port_and_carrier_visibility_radius} hexes away, same as a friendly port.`;
+      }
+      return text;
+    }
+    case "cruiser":
+      return (
+        `A balanced all-rounder -- ${stats.damage} attack, ${stats.hp} HP, moves ${stats.movement}. ASW ` +
+        `${stats.asw} makes it moderately effective against submerged submarines.`
+      );
+    case "destroyer": {
+      const subHp = shipStatsCfg.submarine.hp;
+      const subPunch =
+        stats.asw >= subHp
+          ? `can sink a submerged submarine in a single hit (ASW ${stats.asw})`
+          : `is very effective against submarines (ASW ${stats.asw})`;
+      return (
+        `Not as fast or as heavy a hitter as a battleship or cruiser, but costs less (${stats.cost} ` +
+        `production) and ${subPunch}.`
+      );
+    }
+    case "patrol_boat":
+      return (
+        `Cheap (cost ${stats.cost}) and fast (moves ${stats.movement}), but very fragile (${stats.hp} HP). ` +
+        "Good for scouting out the enemy fleet or a quick raid on an undefended port -- though a " +
+        "submerged submarine stays hidden even from a scout until something fights it."
+      );
+    default:
+      return "";
+  }
+}
+
+// `owner` is the port's current display owner (null for a non-port tile);
+// `viewer` is displayPlayer() -- mirrors the desktop's own
+// _training_port_explanation, using `tile.port_owner` (static, from the
+// board snapshot) vs. `owner` (the live, possibly-captured one) to tell
+// an original port from a captured one.
+function trainingPortExplanation(tile, owner, viewer) {
+  const mine = owner === viewer;
+  const captured = owner !== tile.port_owner;
+  const buildRepair =
+    "Ports let you repair a damaged ship or build a new one -- see the on-screen panel for what this one is building.";
+  if (mine) {
+    const origin = captured ? "You captured this port from the enemy." : "This is one of your original ports.";
+    return (
+      `${origin} ${buildRepair} If it's captured, you won't be able to build or repair ships here anymore ` +
+      "-- and if the enemy ends up holding every port on the map for a full turn, you lose the game."
+    );
+  }
+  const origin = captured ? "The enemy captured this port from you." : "This is one of the enemy's ports.";
+  return (
+    `${origin} Capture it to build and repair ships here yourself, and deny the enemy the same. Hold ` +
+    "every port on the map for a full turn and you win the game instantly."
+  );
+}
+
+// `visible`: whether this hex is within the display player's current fog-
+// of-war vision (always true when fog of war is disabled) -- mirrors the
+// desktop's own _visible_hexes check in _training_terrain_explanation.
+function trainingTerrainExplanation(tile, { owner, viewer, visible } = {}) {
+  if (tile.is_port) {
+    return trainingPortExplanation(tile, owner, viewer);
+  }
+  if (tile.terrain === "land") {
+    return "Land -- ships can't move onto or stop here.";
+  }
+  if (visible) {
+    return (
+      "Open sea -- ships can move, fight, and (submarines) submerge here. This hex is within sight of " +
+      "a friendly port or carrier, so you'd spot any enemy ship here (unless it's a submerged submarine)."
+    );
+  }
+  return (
+    "Open sea -- ships can move, fight, and (submarines) submerge here. This hex is out of sight of " +
+    "any friendly port or carrier, so an enemy ship could be sitting here without you knowing."
+  );
+}
+
+// Splits `text` into lines that each fit within `maxLineWidth` at
+// `font` -- neither drawHoverTooltip nor drawMessageBox wraps on their
+// own (plain fillText), so a caller with a long training-mode string
+// has to hand over already-short-enough lines itself.
+function wrapText(ctx, text, maxLineWidth, font) {
+  ctx.font = font;
+  const words = text.split(" ");
+  const lines = [];
+  let current = "";
+  for (const word of words) {
+    const trial = current ? `${current} ${word}` : word;
+    if (current && ctx.measureText(trial).width > maxLineWidth) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = trial;
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+
+// Tooltip-specific convenience: wraps at TOOLTIP_FONT, within a tooltip
+// box of total width `boxWidth` (accounting for its own left/right
+// padding).
+function wrapTooltipText(ctx, text, boxWidth) {
+  return wrapText(ctx, text, boxWidth - 2 * TOOLTIP_PADDING, TOOLTIP_FONT);
+}
+
+// Training-message modal convenience: wraps at drawMessageBox's own
+// bold-16px line-0 font (slightly wider per character than its regular
+// 13px -- conservative, so even a continuation line rendered at the
+// smaller size never overflows), within a box of total width
+// `boxWidth` (minus drawMessageBox's own left/right padding).
+const TRAINING_MESSAGE_BOX_WIDTH = 600;
+const TRAINING_MESSAGE_BOX_PADDING = 18;
+
+function wrapTrainingMessage(ctx, text) {
+  return wrapText(ctx, text, TRAINING_MESSAGE_BOX_WIDTH - 2 * TRAINING_MESSAGE_BOX_PADDING, "bold 16px sans-serif");
+}
+
+// Intro overlay (see introOpen below) -- training mode's welcome screen,
+// one paragraph per entry so wrapText (which only wraps within a single
+// paragraph, same as HELP_CONTROLS_LINES' own line-at-a-time approach on
+// the desktop) can't run a line break straight into the next paragraph's
+// first word. drawIntroOverlay (hud.js) inserts a blank line between
+// wrapped paragraphs.
+const INTRO_PANEL_WIDTH = 640;
+const INTRO_PANEL_PADDING = 24;
+const INTRO_PARAGRAPHS = [
+  "Welcome to Task Force, the navy strategy game! Your goal is to maneuver your "
+    + "fleet to either capture all the enemy ports (hexes with the red/green anchor "
+    + "symbols) or sink all the other side's ships. Of course they'll be trying to do "
+    + "the same to you, so the best strategy requires a careful combination of "
+    + "defensive and offensive actions.",
+  "There are six different ship types: Battleships, Carriers, Cruisers, Destroyers, "
+    + "Submarines, and Patrol Boats. Each type has a unique set of capabilities -- "
+    + "there's no one best type. In general a mixture of different types will work "
+    + "better than say all destroyers or all battleships.",
+  "Another important aspect of the game is that you don't always know where the "
+    + "other side's ships are. You can only \"see\" hexes near the ports you control, "
+    + "or next to your ships (4 hexes from a carrier, 1 hex for other ship types), so "
+    + "assessing where the enemy's attack is likely to come from is important.",
+  "Now it's time to weigh anchor and get to work. Info texts in the game and the "
+    + "help screen will fill you in on any detailed information you may need. Good "
+    + "hunting!",
+];
+
+function wrapIntroLines(ctx) {
+  const maxWidth = INTRO_PANEL_WIDTH - 2 * INTRO_PANEL_PADDING;
+  const lines = [];
+  INTRO_PARAGRAPHS.forEach((paragraph, i) => {
+    if (i > 0) lines.push("");
+    lines.push(...wrapText(ctx, paragraph, maxWidth, "13px sans-serif"));
+  });
   return lines;
 }
 
@@ -219,17 +436,46 @@ export function startGame(
 
   let helpOpen = false;
   let helpPage = 0;
+  // Training mode's welcome screen (see drawIntroOverlay/anyBlockingOverlay)
+  // -- shown once at the very start of a game with cfg.training.enabled,
+  // dismissed by any key/tap/the bar's own Begin button, never reopened
+  // after that (no toggle key, unlike helpOpen). Mirrors the desktop's
+  // own intro_open.
+  let introOpen = cfg.training.enabled;
+  // Which player's scrollable ship-details modal is open, if any -- see
+  // drawShipDetailsOverlay/scoreboard's own "Details" row. shipDetailsScroll
+  // is a whole-row offset into that player's (sorted) ship list, not a
+  // pixel offset -- reset to 0 every time a details panel is (re)opened.
+  let shipDetailsOpen = null; // 1 | 2 | null
+  let shipDetailsScroll = 0;
   let pendingSurrender = false;
   let sunkMessage = null; // string | null
   let pendingAttackHex = null; // [q, r] | null
   let pendingAttackMessage = null;
   let pendingTurnReport = null; // {turnNumber, stats: {1:{...},2:{...}}} | null
   let pendingSubContact = null; // {attackerInfo, defenderInfo} | null
+  // Training-mode-only expanded notifications (e.g. "Enemy Battleship
+  // sighted!...") -- a modal queue, consumed one at a time via
+  // dismissTrainingMessage, same shape as pendingProductionPorts. Outside
+  // training mode this never fills; the same event instead pushes a
+  // plain, non-blocking Toast (see updateFogOfWar).
+  let pendingTrainingMessages = []; // string[]
+  // Ports still needing an end-of-movement production choice, for the
+  // player who just finished moving -- [[q, r], ...], consumed one at a
+  // time via resolveProductionPrompt. Mirrors desktop's own
+  // pending_production_ports. Non-empty only for a human mover; an AI
+  // mover's choices are all made automatically before this ever fills.
+  let pendingProductionPorts = [];
   let selectedPort = null; // [q, r] | null
 
   let battleLogWatermark = 0;
   let attackToastedShipIds = new Set();
   let attackPausedShipIds = new Set();
+  // Ports currently toasted for "ready but blocked" production (see
+  // toastBlockedProduction) -- rebuilt fresh every call, so a port that
+  // clears and later blocks again re-fires instead of staying silent
+  // forever. Mirrors desktop's own _production_blocked_notified.
+  let blockedProductionNotified = new Set(); // Set<"q,r">
 
   // Cumulative (whole-game) ships lost per side, for the scoreboard --
   // GameState.turn_stats resets every full turn, so it can't answer this;
@@ -260,7 +506,7 @@ export function startGame(
     // reallyEndMovementPhase), unlike aiTurnIter (whose own equivalent
     // check this mirrors), which is never simultaneously true alongside
     // pendingTurnReport in solo/AI play -- this one genuinely can be.
-    if (pendingTurnReport || pendingSubContact) return false;
+    if (pendingTurnReport || pendingSubContact || pendingTrainingMessages.length) return false;
     return mySeat != null && snap.turn.winner == null && snap.turn.current_player !== mySeat;
   }
 
@@ -298,14 +544,43 @@ export function startGame(
     explosions.push({ q, r, radii, remaining: EXPLOSION_SECONDS });
   }
 
+  // One "KIND# cur/max" line per `player`'s currently-live ship, in
+  // ShipKind order (PRODUCTION_PICKER_KINDS) then by display_number --
+  // same ordering as the help screen's own units page. `max` is read
+  // live off shipStatsCfg (not a hardcoded copy), so it stays correct
+  // under a --config override, same reasoning as the help screen's
+  // table.
+  function shipDetailsRows(player) {
+    const kindOrder = Object.fromEntries(PRODUCTION_PICKER_KINDS.map((k, i) => [k, i]));
+    const ships = snap.ships
+      .filter((s) => s.owner === player)
+      .slice()
+      .sort((a, b) => kindOrder[a.kind] - kindOrder[b.kind] || a.display_number - b.display_number);
+    return ships.map((s) => `${shipLabel(s.kind, s.display_number)} ${s.hp}/${shipStatsCfg[s.kind].hp}`);
+  }
+
+  // Moves shipDetailsScroll by `deltaRows`, clamped so the last row is
+  // never scrolled past -- a no-op if shipDetailsOpen is null (e.g. a
+  // stray wheel event).
+  function scrollShipDetails(deltaRows) {
+    if (shipDetailsOpen == null) return;
+    const total = shipDetailsRows(shipDetailsOpen).length;
+    const maxScroll = Math.max(0, total - SHIP_DETAILS_VISIBLE_ROWS);
+    shipDetailsScroll = Math.min(Math.max(shipDetailsScroll + deltaRows, 0), maxScroll);
+  }
+
   function anyBlockingOverlay() {
     return (
+      introOpen ||
       helpOpen ||
+      shipDetailsOpen != null ||
       pendingSurrender ||
       sunkMessage != null ||
       pendingAttackHex != null ||
       pendingTurnReport != null ||
       pendingSubContact != null ||
+      pendingProductionPorts.length > 0 ||
+      pendingTrainingMessages.length > 0 ||
       battle != null
     );
   }
@@ -321,6 +596,7 @@ export function startGame(
     const ctx = canvas.getContext("2d");
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+
     drawBoard(ctx, camera, snap.board, snap.turn.ports, hexSize, visibleHexKeys);
     if (drag) {
       for (const [q, r] of drag.path) {
@@ -347,21 +623,40 @@ export function startGame(
       hpTotals,
       flagHovered: lastMouse != null && scoreboard.pointInFlag(canvas, lastMouse.x, lastMouse.y),
       toggleHovered: lastMouse != null && scoreboard.pointInToggle(canvas, lastMouse.x, lastMouse.y),
+      detailsHoveredPlayer:
+        lastMouse != null && scoreboard.pointInDetailsButton(canvas, 1, lastMouse.x, lastMouse.y)
+          ? 1
+          : lastMouse != null && scoreboard.pointInDetailsButton(canvas, 2, lastMouse.x, lastMouse.y)
+            ? 2
+            : null,
       labels: { 1: playerLabel(1), 2: playerLabel(2) },
     });
     timer.draw(ctx, canvas, portPts());
     toasts.draw(ctx, canvas, scoreboard.geometry(canvas).top + scoreboard.height() + 10);
 
+    if (isRemoteTurnActive()) {
+      ctx.fillStyle = REMOTE_WAIT_DIM_COLOR;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
     if (selectedPort && !pendingTurnReport) {
-      const progress = selectedPortProgress();
-      if (progress) {
+      const status = selectedPortStatus();
+      if (status && status.controller != null) {
         const closeHovered = lastMouse != null && pointInPortPanelClose(canvas, lastMouse.x, lastMouse.y);
-        drawPortPanel(ctx, canvas, progress, { closeHovered });
+        const isOwn = status.controller === displayPlayer();
+        drawPortPanel(ctx, canvas, status, isOwn, { closeHovered });
       }
     }
 
     if (sunkMessage) {
       drawMessageBox(ctx, canvas, [sunkMessage], { bg: SUNK_BG, border: SUNK_BORDER });
+    } else if (pendingTrainingMessages.length) {
+      drawMessageBox(
+        ctx,
+        canvas,
+        [...wrapTrainingMessage(ctx, pendingTrainingMessages[0]), "Tap Continue below, or press any key"],
+        { bg: TOAST_BG, border: TOAST_BORDER, width: TRAINING_MESSAGE_BOX_WIDTH },
+      );
     } else if (pendingSubContact) {
       drawMessageBox(ctx, canvas, ["Submerged sub encountered!", "Tap Continue below, or press any key"], {
         bg: SUB_CONTACT_BG,
@@ -379,6 +674,11 @@ export function startGame(
         ["Surrender?", "Confirm/Cancel below, or [Y]/any other key"],
         { bg: SURRENDER_BG, border: SURRENDER_BORDER },
       );
+    } else if (pendingProductionPorts.length) {
+      drawMessageBox(ctx, canvas, [`Choose production at ${pendingProductionPortLabel()}`, "Tap a ship below, or Skip"], {
+        bg: SUNK_BG,
+        border: SUNK_BORDER,
+      });
     } else if (pendingTurnReport) {
       drawTurnReport(ctx);
     } else if (battle && battle.awaitingDecision) {
@@ -387,7 +687,7 @@ export function startGame(
         ctx,
         canvas,
         [
-          `${shipLabel(battle.attackerInfo.kind, battle.attackerInfo.id)} vs ${shipLabel(battle.defenderInfo.kind, battle.defenderInfo.id)}`,
+          `${shipLabel(battle.attackerInfo.kind, battle.attackerInfo.display_number)} vs ${shipLabel(battle.defenderInfo.kind, battle.defenderInfo.display_number)}`,
           `Round dealt ${r.damage_to_defender}, took ${r.damage_to_attacker}`,
           "Stay/Retreat below, or [Enter]/[Esc]",
         ],
@@ -396,18 +696,41 @@ export function startGame(
     } else if (lastMouse) {
       const { ship, tile } = hoverTarget();
       if (ship) {
+        const lines = shipTooltipLines(ship, shipStatsCfg);
+        if (cfg.training.enabled) {
+          lines.push(
+            "",
+            ...wrapTooltipText(ctx, trainingShipExplanation(ship, shipStatsCfg, cfg.fow), TRAINING_TOOLTIP_WIDTH),
+          );
+        }
         drawHoverTooltip(
           ctx,
           canvas,
           lastMouse.x,
           lastMouse.y,
-          shipTooltipLines(ship, shipStatsCfg),
+          lines,
           rgb(PLAYER_COLORS[ship.owner]),
+          cfg.training.enabled ? { width: TRAINING_TOOLTIP_WIDTH } : undefined,
         );
       } else if (tile) {
-        const portEntry = snap.turn.ports.find((p) => p.q === tile.coord[0] && p.r === tile.coord[1]);
-        const owner = portEntry ? portEntry.display_owner : tile.port_owner;
-        drawHoverTooltip(ctx, canvas, lastMouse.x, lastMouse.y, [tile.port_name || "Port"], rgb(PLAYER_COLORS[owner]));
+        const portEntry = tile.is_port ? snap.turn.ports.find((p) => p.q === tile.coord[0] && p.r === tile.coord[1]) : null;
+        const owner = tile.is_port ? (portEntry ? portEntry.display_owner : tile.port_owner) : null;
+        const barColor = owner != null ? rgb(PLAYER_COLORS[owner]) : NEUTRAL_TOOLTIP_BAR_COLOR;
+        const lines = [tile.is_port ? tile.port_name || "Port" : tile.terrain === "land" ? "Land" : "Sea"];
+        if (cfg.training.enabled) {
+          const visible = visibleHexKeys === null || visibleHexKeys.has(`${tile.coord[0]},${tile.coord[1]}`);
+          const explanation = trainingTerrainExplanation(tile, { owner, viewer: displayPlayer(), visible });
+          lines.push("", ...wrapTooltipText(ctx, explanation, TRAINING_TOOLTIP_WIDTH));
+        }
+        drawHoverTooltip(
+          ctx,
+          canvas,
+          lastMouse.x,
+          lastMouse.y,
+          lines,
+          barColor,
+          cfg.training.enabled ? { width: TRAINING_TOOLTIP_WIDTH } : undefined,
+        );
       }
     }
 
@@ -418,6 +741,17 @@ export function startGame(
     if (helpOpen) {
       drawHelpOverlay(ctx, canvas, helpPage, shipStatsCfg, combatCfg);
     }
+    if (shipDetailsOpen != null) {
+      drawShipDetailsOverlay(ctx, canvas, {
+        player: shipDetailsOpen,
+        playerLabel: playerLabel(shipDetailsOpen),
+        rows: shipDetailsRows(shipDetailsOpen),
+        scroll: shipDetailsScroll,
+      });
+    }
+    if (introOpen) {
+      drawIntroOverlay(ctx, canvas, wrapIntroLines(ctx));
+    }
 
     const barButtons = buttonBarSpec();
     if (barButtons.length) {
@@ -425,6 +759,12 @@ export function startGame(
       const hoveredIndex = lastMouse ? buttonBarIndexAt(canvas, barButtons, bottomOffset, lastMouse.x, lastMouse.y) : -1;
       drawButtonBar(ctx, canvas, barButtons, { bottomOffset, hoveredIndex });
     }
+  }
+
+  function pendingProductionPortLabel() {
+    const [q, r] = pendingProductionPorts[0];
+    const tile = snap.board.tiles.find((t) => t.coord[0] === q && t.coord[1] === r);
+    return tile && tile.port_name ? tile.port_name : `port (${q}, ${r})`;
   }
 
   function drawTurnReport(ctx) {
@@ -450,11 +790,13 @@ export function startGame(
       return;
     }
     const label = playerLabel(snap.turn.current_player);
-    let text = `Turn ${snap.turn.turn_number} -- ${label}'s move    [Drag a ship] Move    [Esc] Cancel move    [Enter] End Movement    [T] Toggle hovered submarine    [Q] Surrender    [H] Help`;
+    let text = `Turn ${snap.turn.turn_number} -- ${label}'s move`;
     if (aiTurnIter) {
       text = `Turn ${snap.turn.turn_number} -- ${label} (AI) is thinking...`;
     } else if (isRemoteTurnActive()) {
       text = `Turn ${snap.turn.turn_number} -- waiting for ${label}'s move...`;
+    } else if (pendingProductionPorts.length) {
+      text = `Turn ${snap.turn.turn_number} -- ${label}, choose production at ${pendingProductionPortLabel()}`;
     }
     statusEl.textContent = text;
   }
@@ -495,12 +837,23 @@ export function startGame(
     for (const info of [battle?.attackerInfo, battle?.defenderInfo, pendingSubContact?.attackerInfo, pendingSubContact?.defenderInfo]) {
       if (info) hiddenShipIds.delete(info.id);
     }
-    // "Spotted!" toast -- once per enemy ship id the first time it's
-    // actually visible (not fog-hidden) to the display player.
+    // "Spotted!" -- once per enemy ship id the first time it's actually
+    // visible (not fog-hidden) to the display player. A plain, non-
+    // blocking Toast normally; in training mode, an expanded modal
+    // message instead, queued so several ships spotted in the same tick
+    // (e.g. an AI's own move revealing more than one) each get their own
+    // turn to be read rather than overwriting one another.
     for (const ship of snap.ships) {
       if (ship.owner === player || hiddenShipIds.has(ship.id) || knownEnemyShipIds.has(ship.id)) continue;
       knownEnemyShipIds.add(ship.id);
-      toasts.push(`${shipLabel(ship.kind, ship.id)} spotted!`);
+      if (cfg.training.enabled) {
+        const kindName = SHIP_KIND_NAMES[ship.kind] ?? ship.kind;
+        pendingTrainingMessages.push(
+          `Enemy ${kindName} sighted! Hold the mouse over it (or tap it) to see its hit points and other stats.`,
+        );
+      } else {
+        toasts.push(`${shipLabel(ship.kind, ship.display_number)} spotted!`);
+      }
     }
   }
 
@@ -523,19 +876,21 @@ export function startGame(
     if (ship && hiddenShipIds && hiddenShipIds.has(ship.id)) ship = null;
     if (ship) return { ship, tile: null };
     const tile = snap.board.tiles.find((t) => t.coord[0] === q && t.coord[1] === r);
-    return { ship: null, tile: tile && tile.is_port ? tile : null };
+    if (!tile) return { ship: null, tile: null };
+    // Outside training mode, only a port is worth a tooltip (plain land/
+    // sea needs no explanation to someone who already knows the rules).
+    // In training mode, any hex does.
+    return { ship: null, tile: tile.is_port || cfg.training.enabled ? tile : null };
   }
 
-  function selectedPortProgress() {
+  // `self.selected_port`'s current dry-dock contents, for *any* port
+  // (friendly or enemy -- see tla.production.port_status's own
+  // docstring on why that's not a visibility violation). `null` if no
+  // port is selected or the tile isn't actually a port.
+  function selectedPortStatus() {
     if (!selectedPort) return null;
-    const buildOrder = cfg.production.build_order;
-    if (!buildOrder.length) return null;
     const key = `${selectedPort[0]},${selectedPort[1]}`;
-    const progress = snap.turn.port_production[key];
-    const index = progress ? progress.next_index : 0;
-    const points = progress ? progress.points : 0;
-    const kind = buildOrder[index % buildOrder.length];
-    return { kind, points, cost: shipStatsCfg[kind].cost };
+    return snap.turn.port_status[key] ?? null;
   }
 
   // The bottom button bar's current content -- a touch-only device has no
@@ -545,18 +900,29 @@ export function startGame(
   // (a plain tap could only ever cancel a surrender confirm, never
   // confirm it; a battle awaiting a round decision ignored taps
   // entirely). Mirrors the keydown handler's own branch order exactly
-  // (helpOpen > pendingSurrender > sunk/attack/turn-report/sub-contact >
-  // battle > drag > winner/AI-turn/remote-turn > normal play), so the
+  // (helpOpen > pendingSurrender > sunk/attack/production-prompt/
+  // turn-report/sub-contact > battle > drag > winner/AI-turn/remote-turn
+  // > normal play), so the
   // bar never offers an action the corresponding key itself wouldn't
   // currently accept. Returns [] to hide the bar entirely (AI/remote
   // turn in progress, or the game already has a winner) -- empty-handed
   // waiting has nothing a button would do.
   function buttonBarSpec() {
     if (snap.turn.winner != null) return [];
+    if (introOpen) {
+      return [{ label: "Begin", onPress: () => { introOpen = false; redraw(); } }];
+    }
     if (helpOpen) {
       return [
         { label: helpPage === 0 ? "Units ›" : "‹ Controls", onPress: () => { helpPage = 1 - helpPage; redraw(); } },
         { label: "Close", onPress: () => { helpOpen = false; redraw(); } },
+      ];
+    }
+    if (shipDetailsOpen != null) {
+      return [
+        { label: "▲ Scroll", onPress: () => { scrollShipDetails(-SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH); redraw(); } },
+        { label: "▼ Scroll", onPress: () => { scrollShipDetails(SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH); redraw(); } },
+        { label: "Close", onPress: () => { shipDetailsOpen = null; redraw(); } },
       ];
     }
     if (pendingSurrender) {
@@ -571,6 +937,33 @@ export function startGame(
     if (pendingAttackHex != null) {
       return [{ label: "Continue", onPress: () => { pendingAttackHex = null; pendingAttackMessage = null; redraw(); } }];
     }
+    if (pendingTrainingMessages.length) {
+      return [{ label: "Continue", onPress: dismissTrainingMessage }];
+    }
+    if (pendingProductionPorts.length) {
+      return [
+        ...PRODUCTION_PICKER_KINDS.map((kind) => ({
+          label: `${SHIP_ABBREVIATIONS[kind]} ${shipStatsCfg[kind].cost}`,
+          onPress: () => resolveProductionPrompt(kind),
+        })),
+        { label: "Skip", onPress: () => resolveProductionPrompt(null) },
+      ];
+    }
+    if (pendingTurnReport) {
+      return [{ label: "Continue", onPress: dismissTurnReport }];
+    }
+    // Checked before the `battle` block below even though a sub contact
+    // is itself raised *from* startBattle() (battle is already non-null,
+    // awaitingDecision: false, the whole time this is up) -- otherwise
+    // that block's own "mid-resolve, nothing to press yet" branch would
+    // swallow this entirely, hiding the Continue button this message box
+    // itself claims exists. See the keydown handler's identical ordering
+    // fix, and isRemoteTurnActive's own note on why this (like
+    // pendingTurnReport) must stay dismissible regardless of whose turn
+    // it technically is.
+    if (pendingSubContact) {
+      return [{ label: "Continue", onPress: dismissSubContact }];
+    }
     if (battle) {
       if (!battle.awaitingDecision) return []; // mid-resolve, nothing to press yet
       return [
@@ -582,12 +975,6 @@ export function startGame(
       return [{ label: "Cancel Move", onPress: () => { cancelDrag(); redraw(); } }];
     }
     if (aiTurnIter || isRemoteTurnActive()) return [];
-    if (pendingTurnReport) {
-      return [{ label: "Continue", onPress: dismissTurnReport }];
-    }
-    if (pendingSubContact) {
-      return [{ label: "Continue", onPress: dismissSubContact }];
-    }
     // Prefers the sticky tap-selection (see selectedShipForToggle) over
     // live mouse hover -- reaching for this button is itself a second,
     // separate click/tap elsewhere on screen, so by the time it's
@@ -619,7 +1006,8 @@ export function startGame(
   // handler (hit-testing), so they can never disagree about where the
   // bar actually is.
   function buttonBarBottomOffset() {
-    return selectedPort && !pendingTurnReport && selectedPortProgress() ? portPanelGeometry(canvas).height + 10 : 0;
+    const status = selectedPort && !pendingTurnReport ? selectedPortStatus() : null;
+    return status && status.controller != null ? portPanelGeometry(canvas).height + 10 : 0;
   }
 
   function cancelDrag() {
@@ -703,6 +1091,15 @@ export function startGame(
     resolveBattleRound();
   }
 
+  // Pops the front training-mode message off the queue -- purely
+  // informational, unlike dismissSubContact, so there's no further
+  // engine call to make; just redraw to either show the next one or
+  // return to normal play.
+  function dismissTrainingMessage() {
+    pendingTrainingMessages.shift();
+    redraw();
+  }
+
   function resolveBattleRound() {
     playSound("attack", soundCfg);
     const result = toPlainJs(engine.battle.resolve_round(battle.attackerProxy, battle.defenderProxy, gameState));
@@ -727,8 +1124,8 @@ export function startGame(
   }
 
   function sunkMessageFor(result, attackerInfo, defenderInfo) {
-    const atk = shipLabel(attackerInfo.kind, attackerInfo.id);
-    const def = shipLabel(defenderInfo.kind, defenderInfo.id);
+    const atk = shipLabel(attackerInfo.kind, attackerInfo.display_number);
+    const def = shipLabel(defenderInfo.kind, defenderInfo.display_number);
     if (result.attacker_sunk && result.defender_sunk) return `${atk} and ${def} both sunk!`;
     if (result.attacker_sunk) return `${atk} sunk!`;
     return `${def} sunk!`;
@@ -742,15 +1139,97 @@ export function startGame(
     refresh();
   }
 
+  // Auto-advances the current human player's movement phase, exactly as
+  // if they'd pressed Enter/tapped End Move, the instant every one of
+  // their own ships has used up its whole movement budget -- there's
+  // nothing left for them to do this half-turn. Checked once per
+  // animation frame (see frame() below) rather than threaded through
+  // every place a ship's movement could hit zero, since several of
+  // those (dismissing an overlay via a bare redraw(), not a full
+  // refresh()) don't otherwise have one single hook to call this from.
+  // Mirrors the turn timer's own auto-end call just above it in frame(),
+  // same guards (no blocking overlay, no AI/remote turn in progress),
+  // plus not mid-drag -- a drag still being dragged out hasn't committed
+  // any movement change yet, so checking mid-drag could fire on stale
+  // pre-drag state. Mirrors tla.rendering.game_view.GameView.
+  // _maybe_auto_end_movement_phase.
+  function maybeAutoEndMovementPhase() {
+    if (snap.turn.winner != null || anyBlockingOverlay() || aiTurnIter || isRemoteTurnActive() || drag) return;
+    const player = snap.turn.current_player;
+    if (playerKinds[player] !== "human") return;
+    const own = snap.ships.filter((s) => s.owner === player);
+    if (own.length === 0 || !own.every((s) => s.movement_remaining === 0)) return;
+    endMovementPhase();
+  }
+
   // Every half-turn transition (a human's "End Movement", or an AI's
   // plan_movement generator running out) funnels through here -- mirrors
-  // tla.rendering.game_view.GameView._maybe_start_ai_turn's own role as
-  // "the one place every half-turn transition funnels through". Shows the
-  // after-action report *before* the real engine call, when this is the
-  // full-turn boundary (MOVE_B -> MOVE_A), so turn_stats/battle_log are
-  // read before that call resets them -- same deferral as the desktop's
-  // own pending_turn_report.
+  // tla.rendering.game_view.GameView._end_movement_phase's own role as
+  // "the one gating entry point every half-turn transition funnels
+  // through". Branches on whether the mover who just finished moving is
+  // AI or human: an AI side picks every eligible port's production
+  // automatically (auto_choose_production) and proceeds straight on; a
+  // human side is prompted one eligible port at a time (see
+  // advanceProductionPrompt/resolveProductionPrompt) before
+  // continueEndMovementPhase() ever runs. Multiplayer note: a human
+  // mover's picks are only ever made/applied on *this* client -- see
+  // tla.web_bridge.apply_remote_record's own docstring on why the other
+  // seat's local run_production independently reproduces an AI's
+  // rotation but not a human's choice (Phase 4, not yet addressed).
   function endMovementPhase() {
+    const mover = snap.turn.current_player;
+    if (playerKinds[mover] === "ai") {
+      autoChooseProduction(engine, gameState, mover);
+      continueEndMovementPhase();
+      return;
+    }
+    pendingProductionPorts = eligiblePortsForChoice(mover);
+    advanceProductionPrompt();
+  }
+
+  // Controlled ports belonging to `player` whose dry dock is currently
+  // free -- derived straight from snap.turn.port_status (already
+  // present for every port, friendly or enemy, see turn_dict), no
+  // separate engine query needed.
+  function eligiblePortsForChoice(player) {
+    return snap.turn.ports
+      .filter((p) => p.display_owner === player)
+      .map((p) => [p.q, p.r])
+      .filter(([q, r]) => {
+        const status = snap.turn.port_status[`${q},${r}`];
+        return status && status.building == null && status.repairing_ship_id == null;
+      });
+  }
+
+  // Shows the next still-pending port's picker (via redraw()'s own
+  // pendingProductionPorts branch + buttonBarSpec), or falls through to
+  // continueEndMovementPhase() once the queue is empty -- same shape as
+  // desktop's _advance_production_prompt.
+  function advanceProductionPrompt() {
+    if (pendingProductionPorts.length) {
+      redraw();
+      updateStatus();
+      return;
+    }
+    continueEndMovementPhase();
+  }
+
+  // `kind` is a ShipKind string (e.g. "destroyer") to build, or null to
+  // decline (skip) this port for now -- mirrors desktop's
+  // _resolve_production_prompt.
+  function resolveProductionPrompt(kind) {
+    const [q, r] = pendingProductionPorts.shift();
+    if (kind != null) {
+      choosePortProduction(engine, gameState, snap.turn.current_player, q, r, kind);
+    }
+    advanceProductionPrompt();
+  }
+
+  // The body endMovementPhase() itself used to be, before the
+  // production-prompt gating above was inserted in front of it --
+  // mirrors desktop's _continue_end_movement_phase (a straight rename
+  // of its own prior _end_movement_phase body).
+  function continueEndMovementPhase() {
     if (supabaseSink) {
       // phase/current_player still reflect the half-turn that just
       // finished at this exact point -- must run before
@@ -797,13 +1276,37 @@ export function startGame(
       if (before != null && before < maxHp && s.hp === maxHp) {
         // Fires only the exact turn a damaged ship crosses to full HP --
         // same as the desktop's own _toast_completed_repairs.
-        toasts.push(`${shipLabel(s.kind, s.id)} repaired`);
+        toasts.push(`${shipLabel(s.kind, s.display_number)} repaired`);
       }
     }
+    toastBlockedProduction();
     battleLogWatermark = 0;
     attackToastedShipIds = new Set();
     attackPausedShipIds = new Set();
     maybeStartAiTurn();
+  }
+
+  // A fully-funded ship can't launch while its port is occupied (by a
+  // ship still being built/repaired there -- see
+  // tla.production.PortStatus.build_ready_blocked). Toasts once per
+  // port per occurrence -- see blockedProductionNotified's own comment
+  // on why it's rebuilt fresh each call instead of only ever growing.
+  // Scoped to both players, same as the repair toast above (not
+  // display-player-scoped).
+  function toastBlockedProduction() {
+    const stillBlocked = new Set();
+    for (const p of snap.turn.ports) {
+      const key = `${p.q},${p.r}`;
+      const status = snap.turn.port_status[key];
+      if (!status || !status.build_ready_blocked) continue;
+      stillBlocked.add(key);
+      if (!blockedProductionNotified.has(key)) {
+        const tile = snap.board.tiles.find((t) => t.coord[0] === p.q && t.coord[1] === p.r);
+        const label = tile && tile.port_name ? tile.port_name : `port (${p.q}, ${p.r})`;
+        toasts.push(`New ${SHIP_ABBREVIATIONS[status.building]} ready at ${label} -- blocked until it's cleared!`);
+      }
+    }
+    blockedProductionNotified = stillBlocked;
   }
 
   // Multiplayer only: absorbs the *other* seat's own half_turn record
@@ -915,7 +1418,7 @@ export function startGame(
       if (!attackToastedShipIds.has(entry.attacker_id)) {
         attackToastedShipIds.add(entry.attacker_id);
         toasts.push(
-          `${shipLabel(entry.attacker_kind, entry.attacker_id)} attacks ${shipLabel(entry.defender_kind, entry.defender_id)}!`,
+          `${shipLabel(entry.attacker_kind, entry.attacker_display_number)} attacks ${shipLabel(entry.defender_kind, entry.defender_display_number)}!`,
         );
       }
       if (entry.defender_sunk || entry.attacker_sunk) {
@@ -928,8 +1431,16 @@ export function startGame(
       }
     }
     if (sunkEntry && blocking) {
-      const attackerInfo = { kind: sunkEntry.attacker_kind, id: sunkEntry.attacker_id };
-      const defenderInfo = { kind: sunkEntry.defender_kind, id: sunkEntry.defender_id };
+      const attackerInfo = {
+        kind: sunkEntry.attacker_kind,
+        id: sunkEntry.attacker_id,
+        display_number: sunkEntry.attacker_display_number,
+      };
+      const defenderInfo = {
+        kind: sunkEntry.defender_kind,
+        id: sunkEntry.defender_id,
+        display_number: sunkEntry.defender_display_number,
+      };
       sunkMessage = sunkMessageFor(
         { attacker_sunk: sunkEntry.attacker_sunk, defender_sunk: sunkEntry.defender_sunk },
         attackerInfo,
@@ -950,7 +1461,7 @@ export function startGame(
       ) {
         attackPausedShipIds.add(entry.defender_id);
         pendingAttackHex = entry.battle_hex;
-        pendingAttackMessage = `${shipLabel(entry.defender_kind, entry.defender_id)} is under attack!`;
+        pendingAttackMessage = `${shipLabel(entry.defender_kind, entry.defender_display_number)} is under attack!`;
         redraw();
         return;
       }
@@ -1075,8 +1586,17 @@ export function startGame(
       }
     }
 
-    if (helpOpen) {
-      helpOpen = false;
+    if (introOpen) {
+      // Same ordering reasoning as helpOpen's own "any tap closes"
+      // check just below -- the barButtons dispatch above (this intro's
+      // own Begin button) must still win when it's actually tapped.
+      introOpen = false;
+      redraw();
+      return;
+    }
+    if (shipDetailsOpen != null) {
+      // Same "any tap closes" convention as helpOpen just above.
+      shipDetailsOpen = null;
       redraw();
       return;
     }
@@ -1086,6 +1606,27 @@ export function startGame(
     }
     if (e.button === 0 && scoreboard.pointInToggle(canvas, e.offsetX, e.offsetY)) {
       scoreboard.toggle();
+      redraw();
+      return;
+    }
+    // Unlike the flag/toggle/drag checks just above and below, these are
+    // NOT unconditional: anyBlockingOverlay() covers every other modal
+    // with its own click-handling further down (the production picker
+    // in particular -- its message box can visually overlap this same
+    // screen position), and a Details tap swallowed here instead of
+    // reaching that modal's own handling left a production choice with
+    // no way to ever actually resolve it (every further tap just
+    // toggled this modal open/closed instead of hitting the picker
+    // underneath).
+    if (e.button === 0 && !anyBlockingOverlay() && scoreboard.pointInDetailsButton(canvas, 1, e.offsetX, e.offsetY)) {
+      shipDetailsOpen = 1;
+      shipDetailsScroll = 0;
+      redraw();
+      return;
+    }
+    if (e.button === 0 && !anyBlockingOverlay() && scoreboard.pointInDetailsButton(canvas, 2, e.offsetX, e.offsetY)) {
+      shipDetailsOpen = 2;
+      shipDetailsScroll = 0;
       redraw();
       return;
     }
@@ -1117,7 +1658,15 @@ export function startGame(
       redraw();
       return;
     }
-    if (aiTurnIter || isRemoteTurnActive()) return;
+    if (pendingTrainingMessages.length) {
+      dismissTrainingMessage();
+      return;
+    }
+    // The picker's own buttons are already handled by the generic
+    // button-bar hit-test above -- this just consumes any OTHER click
+    // (on the map, say) so it can't fall through to a normal-play action
+    // underneath, mirroring desktop's "every click consumed" guard.
+    if (pendingProductionPorts.length) return;
     if (pendingTurnReport) {
       dismissTurnReport();
       return;
@@ -1127,6 +1676,7 @@ export function startGame(
       return;
     }
     if (battle || drag) return;
+    if (aiTurnIter || isRemoteTurnActive()) return;
     if (selectedPort && pointInPortPanelClose(canvas, e.offsetX, e.offsetY)) {
       selectedPort = null;
       redraw();
@@ -1145,7 +1695,11 @@ export function startGame(
     }
     const tile = snap.board.tiles.find((t) => t.coord[0] === q && t.coord[1] === r);
     const portOwner = tile && tile.is_port ? (snap.turn.ports.find((p) => p.q === q && p.r === r)?.display_owner ?? tile.port_owner) : null;
-    if (tile && tile.is_port && portOwner === snap.turn.current_player) {
+    // Any port can be opened now, not just one's own -- see
+    // tla.production.port_status's "spy" docstring on why enemy ports
+    // showing their build/repair status read-only isn't a visibility
+    // violation.
+    if (tile && tile.is_port && portOwner != null) {
       selectedPort = selectedPort && selectedPort[0] === q && selectedPort[1] === r ? null : [q, r];
       redraw();
       return;
@@ -1252,11 +1806,53 @@ export function startGame(
 
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
+    if (shipDetailsOpen != null) {
+      // Repurposes the wheel to scroll the list instead of zooming the
+      // board, which has nothing to do while this covers the window.
+      scrollShipDetails(e.deltaY < 0 ? -SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH : SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH);
+      redraw();
+      return;
+    }
     camera.zoomAt(e.offsetX, e.offsetY, e.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP);
     redraw();
   });
 
+  // Double-click/double-tap directly on a submarine toggles it in one
+  // gesture, right on the ship -- an alternative to tap-selecting it then
+  // reaching for the bottom button bar's separate Submerge/Surface
+  // button, same shortcut [T] already is for a mouse hovering it. Native
+  // dblclick already fires for a real double-tap on touch too (Chrome and
+  // Safari both synthesize it from two quick taps in roughly the same
+  // spot), so no custom timing/tracking is needed here -- each tap's own
+  // pointerdown/pointerup already completes normally first (see
+  // commitDrag's no-op-move "tap to select" branch), this just layers the
+  // toggle on top once the second one lands.
+  canvas.addEventListener("dblclick", (e) => {
+    if (snap.turn.winner != null || anyBlockingOverlay() || aiTurnIter || isRemoteTurnActive()) return;
+    const [q, r] = screenToHex(e.offsetX, e.offsetY);
+    toggleSubmarineAt(q, r);
+  });
+
   window.addEventListener("keydown", (e) => {
+    if (introOpen) {
+      // Checked before even the "h" toggle just below -- the welcome
+      // screen is the very first thing a training-mode player should
+      // see, and any key dismisses it (no toggle key, no page-switching,
+      // unlike helpOpen).
+      introOpen = false;
+      redraw();
+      return;
+    }
+    if (shipDetailsOpen != null) {
+      // Same "pure reference material" reasoning as helpOpen -- Up/W and
+      // Down/S scroll, Escape closes; any other key (including "h") is
+      // ignored rather than closing or opening help on top of this.
+      if (e.key === "Escape") shipDetailsOpen = null;
+      else if (e.key === "ArrowUp" || e.key.toLowerCase() === "w") scrollShipDetails(-1);
+      else if (e.key === "ArrowDown" || e.key.toLowerCase() === "s") scrollShipDetails(1);
+      redraw();
+      return;
+    }
     if (e.key.toLowerCase() === "h") {
       helpOpen = !helpOpen;
       redraw();
@@ -1288,6 +1884,33 @@ export function startGame(
       redraw();
       return;
     }
+    if (pendingTrainingMessages.length) {
+      dismissTrainingMessage();
+      return;
+    }
+    if (pendingProductionPorts.length) {
+      // Only Escape declines (skip) -- unlike the other "any key
+      // dismisses" overlays above, picking a kind is a real decision
+      // that needs its own explicit button tap, so every other key is
+      // swallowed here. Mirrors desktop's own on_key_press branch.
+      if (e.key === "Escape") resolveProductionPrompt(null);
+      return;
+    }
+    if (pendingTurnReport) {
+      dismissTurnReport();
+      return;
+    }
+    // Checked before the `battle` block below even though a sub contact
+    // is itself raised *from* startBattle() (battle is already non-null,
+    // awaitingDecision: false, the whole time this is up) -- otherwise
+    // that block's own unconditional `return` (true whenever `battle`
+    // exists, regardless of awaitingDecision) would swallow every key
+    // press here, which is exactly the bug this ordering fixes: "press
+    // any key" doing nothing while a submerged-sub pause is up.
+    if (pendingSubContact) {
+      dismissSubContact();
+      return;
+    }
     if (battle) {
       if (battle.awaitingDecision && e.key === "Enter") {
         battle.awaitingDecision = false;
@@ -1305,14 +1928,6 @@ export function startGame(
       return;
     }
     if (snap.turn.winner != null || aiTurnIter || isRemoteTurnActive()) return;
-    if (pendingTurnReport) {
-      dismissTurnReport();
-      return;
-    }
-    if (pendingSubContact) {
-      dismissSubContact();
-      return;
-    }
     if (e.key === "Enter") {
       endMovementPhase();
     } else if (e.key.toLowerCase() === "t") {
@@ -1347,6 +1962,8 @@ export function startGame(
       if (drag) cancelDrag();
       selectedPort = null;
       endMovementPhase();
+    } else {
+      maybeAutoEndMovementPhase();
     }
     redraw();
     requestAnimationFrame(frame);
@@ -1410,6 +2027,9 @@ export function startGame(
       pendingSubContact,
       selectedPort,
       helpOpen,
+      introOpen,
+      shipDetailsOpen,
+      shipDetailsScroll,
       battle: battle ? { awaitingDecision: battle.awaitingDecision } : null,
       toastCount: toasts.items.length,
       toastTexts: toasts.items.map((t) => t.text),

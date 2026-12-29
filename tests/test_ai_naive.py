@@ -2174,6 +2174,7 @@ def test_being_attacked_reveals_the_attacker_to_the_defenders_own_model():
         BattleLogEntry(
             attacker_id=7, attacker_kind=ShipKind.SUBMARINE, attacker_owner=PLAYER_A,
             defender_id=2, defender_kind=ShipKind.BATTLESHIP, defender_owner=PLAYER_B,
+            attacker_display_number=7, defender_display_number=2,
             battle_hex=AxialCoord(3, 0), damage_to_defender=1, damage_to_attacker=1,
             attacker_carrier_bonus=0, defender_carrier_bonus=0,
             defender_hp_after=11, attacker_hp_after=3, defender_sunk=False, attacker_sunk=False,
@@ -2211,6 +2212,7 @@ def test_an_attacker_that_dies_in_the_exchange_is_recorded_sunk_by_the_defenders
         BattleLogEntry(
             attacker_id=7, attacker_kind=ShipKind.SUBMARINE, attacker_owner=PLAYER_A,
             defender_id=2, defender_kind=ShipKind.BATTLESHIP, defender_owner=PLAYER_B,
+            attacker_display_number=7, defender_display_number=2,
             battle_hex=AxialCoord(3, 0), damage_to_defender=1, damage_to_attacker=4,
             attacker_carrier_bonus=0, defender_carrier_bonus=0,
             defender_hp_after=11, attacker_hp_after=0, defender_sunk=False, attacker_sunk=True,

@@ -32,6 +32,11 @@ def test_from_dict_with_empty_dict_matches_default_config():
     assert Config.from_dict({}) == Config()
 
 
+def test_training_mode_defaults_off_and_can_be_enabled_via_override():
+    assert Config().training.enabled is False
+    assert Config.from_dict({"training": {"enabled": True}}).training.enabled is True
+
+
 def test_from_dict_parses_fleet_and_production_by_player():
     data = {
         "fleet_by_player": {

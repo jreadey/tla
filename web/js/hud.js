@@ -61,6 +61,15 @@ const SCOREBOARD_FLAG_SIZE = 16;
 const SCOREBOARD_FLAG_LEFT = 135;
 const SCOREBOARD_TOGGLE_SIZE = 16;
 const SCOREBOARD_ROWS = ["Ships", "Lost", "HP"];
+// "Details" row -- a "View" button per player, opening that player's
+// scrollable ship-details modal (see game.js's own shipDetailsOpen and
+// drawShipDetailsOverlay just below). Button geometry only -- the row's
+// own label is drawn inline in Scoreboard.draw(), same as the plain
+// stat rows just above it.
+const SCOREBOARD_DETAILS_BUTTON_WIDTH = 64;
+const SCOREBOARD_DETAILS_BUTTON_HEIGHT = 18;
+const SCOREBOARD_DETAILS_BUTTON_BG = "rgba(60, 60, 60, 0.92)";
+const SCOREBOARD_DETAILS_BUTTON_HOVER_BG = "rgba(85, 85, 85, 0.92)";
 
 function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
@@ -107,7 +116,8 @@ export class Scoreboard {
 
   height() {
     if (this.collapsed) return SCOREBOARD_HEADER_HEIGHT;
-    return SCOREBOARD_HEADER_HEIGHT + SCOREBOARD_PADDING + SCOREBOARD_LINE_HEIGHT * 3;
+    // 3 stat rows (Ships/Lost/HP) + 1 Details row.
+    return SCOREBOARD_HEADER_HEIGHT + SCOREBOARD_PADDING + SCOREBOARD_LINE_HEIGHT * 4;
   }
 
   geometry(canvas) {
@@ -154,6 +164,30 @@ export class Scoreboard {
     return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
   }
 
+  // `player` is 1 or 2 (PLAYER_A/PLAYER_B) -- the Details row's own
+  // "View" button for that column. Only meaningful (and only drawn)
+  // while expanded, same as the stat rows above it.
+  detailsButtonRect(canvas, player) {
+    const g = this.geometry(canvas);
+    const valueColWidth = (g.width - SCOREBOARD_LABEL_COL_WIDTH) / 2;
+    const colCenter =
+      g.left + SCOREBOARD_LABEL_COL_WIDTH + valueColWidth * (player === 1 ? 0.5 : 1.5);
+    const headerY = g.top + SCOREBOARD_HEADER_HEIGHT + SCOREBOARD_PADDING / 2;
+    const rowY = headerY + SCOREBOARD_LINE_HEIGHT * 0.5 + SCOREBOARD_LINE_HEIGHT * 3;
+    return {
+      left: colCenter - SCOREBOARD_DETAILS_BUTTON_WIDTH / 2,
+      top: rowY - SCOREBOARD_DETAILS_BUTTON_HEIGHT / 2,
+      width: SCOREBOARD_DETAILS_BUTTON_WIDTH,
+      height: SCOREBOARD_DETAILS_BUTTON_HEIGHT,
+    };
+  }
+
+  pointInDetailsButton(canvas, player, x, y) {
+    if (this.collapsed) return false;
+    const r = this.detailsButtonRect(canvas, player);
+    return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
+  }
+
   toggle() {
     this.collapsed = !this.collapsed;
   }
@@ -163,7 +197,7 @@ export class Scoreboard {
     this.pos = { left: this.pos.left + dx, top: this.pos.top + dy };
   }
 
-  draw(ctx, canvas, { shipCounts, lostCounts, hpTotals, flagHovered, toggleHovered, labels = DEFAULT_PLAYER_LABELS }) {
+  draw(ctx, canvas, { shipCounts, lostCounts, hpTotals, flagHovered, toggleHovered, detailsHoveredPlayer = null, labels = DEFAULT_PLAYER_LABELS }) {
     const g = this.geometry(canvas);
     ctx.fillStyle = SCOREBOARD_BG;
     roundedRect(ctx, g.left, g.top, g.width, g.height);
@@ -228,6 +262,24 @@ export class Scoreboard {
       ctx.fillStyle = rgb(PLAYER_COLORS[2]);
       ctx.fillText(String(values[i][1]), colCenters[1], y);
     });
+
+    const detailsY = rowsTop + SCOREBOARD_LINE_HEIGHT * 3;
+    ctx.textAlign = "left";
+    ctx.fillStyle = "rgb(200, 200, 200)";
+    ctx.fillText("Details", g.left + SCOREBOARD_PADDING, detailsY);
+    for (const player of [1, 2]) {
+      const r = this.detailsButtonRect(canvas, player);
+      ctx.fillStyle = detailsHoveredPlayer === player ? SCOREBOARD_DETAILS_BUTTON_HOVER_BG : SCOREBOARD_DETAILS_BUTTON_BG;
+      roundedRect(ctx, r.left, r.top, r.width, r.height, 3);
+      ctx.fill();
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = "11px sans-serif";
+      ctx.fillStyle = TEXT_WHITE;
+      ctx.fillText("View", r.left + r.width / 2, r.top + r.height / 2);
+    }
+    ctx.textBaseline = "middle";
+    ctx.font = "12px sans-serif";
   }
 
   _drawFlag(ctx, rect) {
@@ -503,10 +555,12 @@ export const HELP_CONTROLS_LINES = [
   "  Escape: retreat from a battle, cancel a drag, or close a panel",
   "  Move a ship onto an enemy ship to attack it",
   "  T: surface/submerge a hovered submarine (before it moves this turn)",
+  "  (or double-click/double-tap the submarine itself)",
   "",
   "PORTS & WINNING",
-  "  Click a port you control to see its production queue",
+  "  Click any port (yours or the enemy's) to spy on its dry dock",
   "  (tap it again, the x in its corner, or Escape, to close it)",
+  "  After ending your move, pick what each free dry dock builds next",
   "  Capture an enemy port by moving a ship onto it",
   "  Win by sinking the enemy's whole fleet, or by holding every port",
   "  on the map for one full turn running",
@@ -626,6 +680,114 @@ export function drawHelpOverlay(ctx, canvas, page, shipStats, combatConfig) {
 }
 
 // ---------------------------------------------------------------------
+// Intro overlay -- training mode's welcome screen (see game.js's own
+// introOpen/wrapIntroLines). Same dim-then-centered-panel chrome as
+// drawHelpOverlay just above, reusing its colors; `lines` is already
+// wrapped (and paragraph-separated with blank entries) by the caller,
+// same contract drawMessageBox's callers already follow for a long
+// training-mode string.
+// ---------------------------------------------------------------------
+export function drawIntroOverlay(ctx, canvas, lines) {
+  drawDimOverlay(ctx, canvas, HELP_FADE);
+  const width = 640;
+  const padding = 24;
+  const lineHeight = 20;
+  const titleAreaHeight = 50;
+  const footerAreaHeight = 36;
+  const height = Math.min(
+    canvas.height - 40,
+    padding * 2 + titleAreaHeight + lineHeight * lines.length + footerAreaHeight,
+  );
+  const left = (canvas.width - width) / 2;
+  const top = (canvas.height - height) / 2;
+  ctx.fillStyle = HELP_PANEL_BG;
+  roundedRect(ctx, left, top, width, height, 10);
+  ctx.fill();
+  ctx.strokeStyle = HELP_PANEL_BORDER;
+  ctx.lineWidth = 2;
+  roundedRect(ctx, left, top, width, height, 10);
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.font = "bold 20px sans-serif";
+  ctx.fillStyle = TEXT_WHITE;
+  ctx.fillText("Welcome to Task Force", canvas.width / 2, top + padding + 10);
+
+  ctx.textAlign = "left";
+  ctx.font = "13px sans-serif";
+  ctx.fillStyle = HELP_TEXT;
+  let y = top + padding + titleAreaHeight;
+  for (const line of lines) {
+    ctx.fillText(line, left + padding, y);
+    y += lineHeight;
+  }
+
+  ctx.textAlign = "center";
+  ctx.font = "12px sans-serif";
+  ctx.fillStyle = HELP_FOOTER;
+  ctx.fillText("Tap anywhere, or press any key, to begin", canvas.width / 2, top + height - padding);
+}
+
+// ---------------------------------------------------------------------
+// Ship-details modal -- a scrollable per-player list of every live
+// ship's callsign and current/undamaged HP ("BB1 8/12"), opened from
+// the scoreboard's own "Details" row (see Scoreboard.detailsButtonRect).
+// Scroll position (`scroll`) is a whole-row offset into `rows`, not a
+// pixel offset, so every visible row is always drawn complete, never
+// clipped -- same approach as the desktop's own _draw_ship_details_
+// overlay.
+// ---------------------------------------------------------------------
+export const SHIP_DETAILS_VISIBLE_ROWS = 16;
+export const SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH = 3;
+const SHIP_DETAILS_PANEL_WIDTH = 360;
+const SHIP_DETAILS_PANEL_PADDING = 20;
+const SHIP_DETAILS_TITLE_AREA_HEIGHT = 40;
+const SHIP_DETAILS_FOOTER_AREA_HEIGHT = 30;
+const SHIP_DETAILS_ROW_HEIGHT = 22;
+
+export function drawShipDetailsOverlay(ctx, canvas, { player, playerLabel, rows, scroll }) {
+  drawDimOverlay(ctx, canvas, HELP_FADE);
+  const width = SHIP_DETAILS_PANEL_WIDTH;
+  const height =
+    SHIP_DETAILS_PANEL_PADDING * 2
+    + SHIP_DETAILS_TITLE_AREA_HEIGHT
+    + SHIP_DETAILS_ROW_HEIGHT * SHIP_DETAILS_VISIBLE_ROWS
+    + SHIP_DETAILS_FOOTER_AREA_HEIGHT;
+  const left = (canvas.width - width) / 2;
+  const top = (canvas.height - height) / 2;
+  ctx.fillStyle = HELP_PANEL_BG;
+  roundedRect(ctx, left, top, width, height, 10);
+  ctx.fill();
+  ctx.strokeStyle = HELP_PANEL_BORDER;
+  ctx.lineWidth = 2;
+  roundedRect(ctx, left, top, width, height, 10);
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.font = "bold 16px sans-serif";
+  ctx.fillStyle = rgb(PLAYER_COLORS[player]);
+  ctx.fillText(`${playerLabel} Ships`, canvas.width / 2, top + SHIP_DETAILS_PANEL_PADDING + 10);
+
+  const visible = rows.slice(scroll, scroll + SHIP_DETAILS_VISIBLE_ROWS);
+  ctx.textAlign = "left";
+  ctx.font = "13px monospace";
+  ctx.fillStyle = HELP_TEXT;
+  let y = top + SHIP_DETAILS_PANEL_PADDING + SHIP_DETAILS_TITLE_AREA_HEIGHT;
+  for (const line of visible) {
+    ctx.fillText(line, left + SHIP_DETAILS_PANEL_PADDING, y);
+    y += SHIP_DETAILS_ROW_HEIGHT;
+  }
+
+  ctx.textAlign = "center";
+  ctx.font = "12px sans-serif";
+  ctx.fillStyle = HELP_FOOTER;
+  const footer = rows.length
+    ? `Showing ${scroll + 1}-${scroll + visible.length} of ${rows.length}    Wheel: scroll    Esc or tap: close`
+    : "No ships remaining    Esc or tap: close";
+  ctx.fillText(footer, canvas.width / 2, top + height - SHIP_DETAILS_PANEL_PADDING);
+}
+
+// ---------------------------------------------------------------------
 // Read-only port panel -- a port's current build-in-progress, centered
 // at the bottom of the screen. Fixed screen position, independent of the
 // port's actual map location (same as the desktop).
@@ -667,15 +829,28 @@ export function pointInPortPanelClose(canvas, x, y) {
   return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
 }
 
-export function drawPortPanel(ctx, canvas, { kind, points, cost }, { closeHovered = false } = {}) {
+// `status` is a tla.production.PortStatus-shaped object (see
+// tla.web_bridge.turn_dict's "port_status" key) -- works for any port,
+// friendly or enemy (see tla.production.port_status's own docstring on
+// why showing it isn't a visibility violation). `isOwn` picks the
+// title/accent; caller derives it from whichever seat is actually
+// looking (see game.js's displayPlayer()).
+export function drawPortPanel(ctx, canvas, status, isOwn, { closeHovered = false } = {}) {
   const g = portPanelGeometry(canvas);
+  const accent = rgb(PLAYER_COLORS[status.controller]);
   ctx.fillStyle = PORT_PANEL_BG;
   roundedRect(ctx, g.left, g.top, g.width, g.height, 8);
   ctx.fill();
+  ctx.fillStyle = accent;
+  ctx.fillRect(g.left, g.top, g.width, 4);
   ctx.textAlign = "center";
   ctx.font = "bold 13px sans-serif";
   ctx.fillStyle = TEXT_WHITE;
-  ctx.fillText("Building", g.left + g.width / 2, g.top + PORT_PANEL_HEADER_HEIGHT / 2 + PORT_PANEL_MARGIN / 2);
+  ctx.fillText(
+    isOwn ? "Port Production" : "Enemy Port (spy)",
+    g.left + g.width / 2,
+    g.top + PORT_PANEL_HEADER_HEIGHT / 2 + PORT_PANEL_MARGIN / 2,
+  );
 
   const closeRect = portPanelCloseRect(canvas);
   if (closeHovered) {
@@ -692,14 +867,25 @@ export function drawPortPanel(ctx, canvas, { kind, points, cost }, { closeHovere
   ctx.stroke();
 
   const iconCenterY = g.top + PORT_PANEL_HEADER_HEIGHT + PORT_PANEL_ICON_ROW_HEIGHT / 2;
-  drawShipGlyph(ctx, [g.left + g.width / 2, iconCenterY - 14], 24, kind, "rgb(220, 220, 220)", {});
   ctx.font = "12px sans-serif";
   ctx.fillStyle = "rgb(200, 200, 200)";
-  ctx.fillText(
-    `${SHIP_KIND_LABELS[kind] ?? kind} -- ${points}/${cost}`,
-    g.left + g.width / 2,
-    iconCenterY + 30,
-  );
+  if (status.building != null) {
+    drawShipGlyph(ctx, [g.left + g.width / 2, iconCenterY - 14], 24, status.building, accent, {});
+    ctx.fillText(
+      `${SHIP_KIND_LABELS[status.building] ?? status.building} -- ${status.points}/${status.building_cost}`,
+      g.left + g.width / 2,
+      iconCenterY + 30,
+    );
+  } else if (status.repairing_kind != null) {
+    drawShipGlyph(ctx, [g.left + g.width / 2, iconCenterY - 14], 24, status.repairing_kind, accent, {});
+    ctx.fillText(
+      `Repairing -- ${status.repairing_hp}/${status.repairing_max_hp} HP`,
+      g.left + g.width / 2,
+      iconCenterY + 30,
+    );
+  } else {
+    ctx.fillText("Idle", g.left + g.width / 2, iconCenterY + 30);
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -709,25 +895,30 @@ export function drawPortPanel(ctx, canvas, { kind, points, cost }, { closeHovere
 // different content and owner-colored top bar).
 // ---------------------------------------------------------------------
 const TOOLTIP_WIDTH = 170;
-const TOOLTIP_PADDING = 10;
+export const TOOLTIP_PADDING = 10;
 const TOOLTIP_LINE_HEIGHT = 18;
 const TOOLTIP_OFFSET = 16;
+export const TOOLTIP_FONT = "12px sans-serif";
 
-export function drawHoverTooltip(ctx, canvas, mouseX, mouseY, lines, barColorRgbString) {
+// `width` defaults to the normal, narrow tooltip -- training mode (see
+// game.js's own trainingShipExplanation/trainingTerrainExplanation)
+// passes a wider one so its own extra, wrapped explanation lines have
+// room to breathe.
+export function drawHoverTooltip(ctx, canvas, mouseX, mouseY, lines, barColorRgbString, { width = TOOLTIP_WIDTH } = {}) {
   const height = TOOLTIP_PADDING * 2 + TOOLTIP_LINE_HEIGHT * lines.length;
   let left = mouseX + TOOLTIP_OFFSET;
-  if (left + TOOLTIP_WIDTH > canvas.width) left = mouseX - TOOLTIP_OFFSET - TOOLTIP_WIDTH;
+  if (left + width > canvas.width) left = mouseX - TOOLTIP_OFFSET - width;
   let top = mouseY + TOOLTIP_OFFSET;
   if (top + height > canvas.height) top = mouseY - TOOLTIP_OFFSET - height;
 
   ctx.fillStyle = TOOLTIP_BG;
-  ctx.fillRect(left, top, TOOLTIP_WIDTH, height);
+  ctx.fillRect(left, top, width, height);
   ctx.fillStyle = barColorRgbString;
-  ctx.fillRect(left, top, TOOLTIP_WIDTH, 4);
+  ctx.fillRect(left, top, width, 4);
 
   ctx.textAlign = "left";
   ctx.textBaseline = "top";
-  ctx.font = "12px sans-serif";
+  ctx.font = TOOLTIP_FONT;
   ctx.fillStyle = TEXT_WHITE;
   lines.forEach((line, i) => {
     ctx.fillText(line, left + TOOLTIP_PADDING, top + TOOLTIP_PADDING + i * TOOLTIP_LINE_HEIGHT);
@@ -823,3 +1014,4 @@ export function drawVictoryBanner(ctx, canvas, winnerLabel, winnerColorRgbString
   ctx.fillText(text, canvas.width / 2, canvas.height / 2);
   ctx.restore();
 }
+

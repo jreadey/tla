@@ -54,7 +54,7 @@ from pathlib import Path
 
 from tla.ai.task_force import TaskForce
 from tla.config import Config
-from tla.game_state import BattleLogEntry, GameState, MoveLogEntry, TurnPhase, TurnStats
+from tla.game_state import BattleLogEntry, GameState, MoveLogEntry, PortProduction, TurnPhase, TurnStats
 from tla.ship import Ship
 from tla.supabase_sink import SupabaseSink
 from tla.tile import PlayerId, Tile
@@ -69,6 +69,7 @@ def _ship_dict(ship: Ship) -> dict:
         "hp": ship.current_hp,
         "surfaced": ship.surfaced,
         "movement_remaining": ship.movement_remaining,
+        "display_number": ship.display_number,
     }
 
 
@@ -114,6 +115,8 @@ def _battle_log_entry_dict(entry: BattleLogEntry) -> dict:
         "defender_id": entry.defender_id,
         "defender_kind": entry.defender_kind.value,
         "defender_owner": entry.defender_owner,
+        "attacker_display_number": entry.attacker_display_number,
+        "defender_display_number": entry.defender_display_number,
         "battle_hex": [entry.battle_hex.q, entry.battle_hex.r],
         "damage_to_defender": entry.damage_to_defender,
         "damage_to_attacker": entry.damage_to_attacker,
@@ -180,6 +183,50 @@ def _enemy_beliefs_dict(enemy_beliefs: dict[PlayerId, dict]) -> dict:
 
 def _ports(game_state: GameState) -> list[dict]:
     return [_port_dict(tile) for tile in game_state.board.tiles.values() if tile.is_port]
+
+
+def _port_production_dict(production: PortProduction) -> dict:
+    return {
+        "next_index": production.next_index,
+        "points": production.points,
+        "current_choice": production.current_choice.value if production.current_choice is not None else None,
+    }
+
+
+def _port_productions(game_state: GameState) -> dict:
+    """Both players' complete per-port dry-dock state (see
+    `tla.game_state.PortProduction`), keyed first by player (stringified,
+    same convention as `_turn_stats_dict`) then by `"q,r"` port coord --
+    a port missing from a player's own mapping has never had anything
+    happen at it, equivalent to a fresh, idle dock (see
+    `PortProduction`'s own docstring), so only non-default entries need
+    transmitting.
+
+    New ground, unlike everything else in this module -- there's no
+    prior serialization to extend here, since per-port production
+    choice is new, player-driven state (see
+    `tla.production.choose_production`). Needed for real multiplayer
+    correctness: `tla.turn_manager.TurnManager.end_movement_phase` runs
+    `tla.production.run_production` for *both* players at once, at
+    every full-turn boundary, independently on each seat's own local
+    `GameState` (see `tla.web_bridge.apply_remote_record`'s own
+    docstring on why that's safe for a *deterministic* function of
+    `game_state`'s own fields) -- but a human player's own
+    `current_choice` is a real decision the other seat's client has no
+    way to derive on its own the way an AI's plain rotation always
+    could. Captured as *both* players' state, not just the mover's own,
+    because a port capture mid-movement (see
+    `tla.production.handle_port_capture`) can reset the *other*
+    player's own dry dock too, entirely on the mover's own client -- the
+    other seat needs that reflected as well, not just newly-chosen
+    kinds."""
+    return {
+        str(player): {
+            f"{coord.q},{coord.r}": _port_production_dict(production)
+            for coord, production in state.port_production.items()
+        }
+        for player, state in game_state.players.items()
+    }
 
 
 def _task_force_dict(force: TaskForce) -> dict:
@@ -253,6 +300,7 @@ def half_turn_record(
         "phase": phase.value,
         "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
         "ports": _ports(game_state),
+        "port_production": _port_productions(game_state),
         "turn_stats": _turn_stats_dict(game_state.turn_stats),
         "battle_log": [_battle_log_entry_dict(e) for e in game_state.battle_log],
         "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],
@@ -275,6 +323,7 @@ def final_record(
         "winner": game_state.winner,
         "ships": [_ship_dict(ship) for ship in game_state.ships.values()],
         "ports": _ports(game_state),
+        "port_production": _port_productions(game_state),
         "turn_stats": _turn_stats_dict(game_state.turn_stats),
         "battle_log": [_battle_log_entry_dict(e) for e in game_state.battle_log],
         "move_log": [_move_log_entry_dict(e) for e in game_state.move_log],

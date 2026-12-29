@@ -5,14 +5,13 @@ import pytest
 
 from tla.board import Board
 from tla.config import Config, MapConfig, PortConfig
-from tla.hexgrid import AxialCoord, axial_to_offset, axial_to_pixel, distance, neighbors, offset_to_axial
+from tla.hexgrid import AxialCoord, axial_to_offset, distance, neighbors, offset_to_axial
 from tla.mapgen import (
     _derive_seed,
     _generate_map_once,
     _map_is_playable,
     _multi_source_sea_distance,
     _ports_have_sea_room,
-    filter_islet_contours,
     generate_map,
     has_allied_ports_within_sea_range,
     has_fully_connected_sea,
@@ -20,7 +19,6 @@ from tla.mapgen import (
     has_sea_route_coverage,
     has_wide_enough_sea_passage,
     largest_sea_component,
-    prune_coastline_excursions,
     resolve_seed,
 )
 from tla.seed_pools import profile_key
@@ -230,151 +228,11 @@ def test_ports_border_the_main_sea_not_an_isolated_pond():
 _HEX_SIZE = 18.0
 
 
-def _small_square_loop(center: tuple[float, float]) -> list[tuple[tuple[float, float], tuple[float, float]]]:
-    """A tiny closed 4-segment loop of points all well within one hex around
-    `center`, matching what an isolated noise bump would draw."""
-    cx, cy = center
-    a, b, c, d = (cx - 0.5, cy - 0.5), (cx + 0.5, cy - 0.5), (cx + 0.5, cy + 0.5), (cx - 0.5, cy + 0.5)
-    return [(a, b), (b, c), (c, d), (d, a)]
-
-
 def _board_with(coord_terrains: dict[AxialCoord, TerrainType]) -> Board:
     board = Board(width=10, height=10, hex_pixel_size=_HEX_SIZE)
     for coord, terrain in coord_terrains.items():
         board.tiles[coord] = Tile(coord=coord, terrain=terrain)
     return board
-
-
-def test_filter_islet_contours_drops_a_closed_loop_over_sea_only():
-    sea_coord = AxialCoord(0, 0)
-    board = _board_with({sea_coord: TerrainType.SEA})
-    segments = _small_square_loop(axial_to_pixel(sea_coord, _HEX_SIZE))
-
-    assert filter_islet_contours(segments, board) == []
-
-
-def test_filter_islet_contours_keeps_a_closed_loop_touching_land():
-    land_coord = AxialCoord(3, 3)
-    board = _board_with({land_coord: TerrainType.LAND})
-    segments = _small_square_loop(axial_to_pixel(land_coord, _HEX_SIZE))
-
-    kept = filter_islet_contours(segments, board)
-
-    assert sorted(kept) == sorted(segments)
-
-
-def test_filter_islet_contours_always_keeps_an_open_path():
-    # A path with an unshared (degree-1) endpoint represents a coastline
-    # that reaches the raster's outer boundary and continues past the
-    # generated bounds -- always real geography, regardless of the hexes
-    # its points happen to fall in.
-    sea_coord = AxialCoord(0, 0)
-    board = _board_with({sea_coord: TerrainType.SEA})
-    cx, cy = axial_to_pixel(sea_coord, _HEX_SIZE)
-    p1, p2, p3 = (cx - 0.5, cy), (cx, cy), (cx + 0.5, cy)
-    segments = [(p1, p2), (p2, p3)]
-
-    assert filter_islet_contours(segments, board) == segments
-
-
-def test_filter_islet_contours_treats_independent_loops_separately():
-    sea_coord = AxialCoord(0, 0)
-    land_coord = AxialCoord(3, 3)
-    board = _board_with({sea_coord: TerrainType.SEA, land_coord: TerrainType.LAND})
-    islet = _small_square_loop(axial_to_pixel(sea_coord, _HEX_SIZE))
-    real_island = _small_square_loop(axial_to_pixel(land_coord, _HEX_SIZE))
-
-    kept = filter_islet_contours(islet + real_island, board)
-
-    assert sorted(kept) == sorted(real_island)
-
-
-def test_prune_coastline_excursions_straightens_a_sea_only_loop():
-    # An open coastline (reaches the raster boundary on both ends, like a
-    # real one always does) that wanders out over open sea partway along
-    # and loops back close to where it left -- exactly the shape
-    # filter_islet_contours correctly leaves alone (it's one path, still
-    # touching real land elsewhere -- not modeled here, since this test
-    # is only about the excursion itself), but still visual noise.
-    sea_coord = AxialCoord(0, 0)
-    board = _board_with({sea_coord: TerrainType.SEA})
-    cx, cy = axial_to_pixel(sea_coord, _HEX_SIZE)
-    far_left = (cx - 100, cy)
-    i_point = (cx - 1, cy)
-    detour = [
-        (cx - 1, cy + 5),
-        (cx + 4, cy + 5),
-        (cx + 4, cy + 10),
-        (cx - 4, cy + 10),
-        (cx - 4, cy + 5),
-    ]
-    j_point = (cx - 0.5, cy + 0.3)  # close to i_point -- within snap_radius
-    far_right = (cx + 100, cy)
-    points = [far_left, i_point, *detour, j_point, far_right]
-    segments = list(zip(points, points[1:]))
-
-    pruned = prune_coastline_excursions(segments, board)
-
-    pruned_points = {p for seg in pruned for p in seg}
-    assert far_left in pruned_points
-    assert far_right in pruned_points
-    for p in detour:
-        assert p not in pruned_points
-
-
-def test_prune_coastline_excursions_keeps_a_loop_that_touches_land():
-    # Same shape as above, but the detour's apex is a real LAND hex --
-    # a genuine thin peninsula, not noise, so this must survive intact.
-    sea_coord = AxialCoord(0, 0)
-    land_coord = AxialCoord(0, 1)
-    board = _board_with({sea_coord: TerrainType.SEA, land_coord: TerrainType.LAND})
-    cx, cy = axial_to_pixel(sea_coord, _HEX_SIZE)
-    lx, ly = axial_to_pixel(land_coord, _HEX_SIZE)
-    far_left = (cx - 100, cy)
-    i_point = (cx - 1, cy)
-    detour = [
-        (cx - 1, cy + 5),
-        (lx, ly),  # the peninsula's tip -- lands in the real LAND hex
-        (cx + 4, cy + 10),
-        (cx - 4, cy + 10),
-        (cx - 4, cy + 5),
-    ]
-    j_point = (cx - 0.5, cy + 0.3)
-    far_right = (cx + 100, cy)
-    points = [far_left, i_point, *detour, j_point, far_right]
-    segments = list(zip(points, points[1:]))
-
-    pruned = prune_coastline_excursions(segments, board)
-
-    assert sorted(pruned) == sorted(segments)
-
-
-def test_prune_coastline_excursions_ignores_a_short_zigzag():
-    # Two points close together but only 3 apart along the path -- below
-    # min_excursion_points, ordinary fine-raster roughness rather than a
-    # genuine out-and-back loop. Left untouched.
-    sea_coord = AxialCoord(0, 0)
-    board = _board_with({sea_coord: TerrainType.SEA})
-    cx, cy = axial_to_pixel(sea_coord, _HEX_SIZE)
-    points = [
-        (cx - 100, cy),
-        (cx - 1, cy),
-        (cx, cy + 1),
-        (cx + 1, cy),
-        (cx - 0.5, cy + 0.3),
-        (cx + 100, cy),
-    ]
-    segments = list(zip(points, points[1:]))
-
-    assert prune_coastline_excursions(segments, board) == segments
-
-
-def test_prune_coastline_excursions_leaves_a_normal_small_island_alone():
-    land_coord = AxialCoord(3, 3)
-    board = _board_with({land_coord: TerrainType.LAND})
-    segments = _small_square_loop(axial_to_pixel(land_coord, _HEX_SIZE))
-
-    assert sorted(prune_coastline_excursions(segments, board)) == sorted(segments)
 
 
 def test_port_tiles_are_occupiable_but_other_land_is_not():

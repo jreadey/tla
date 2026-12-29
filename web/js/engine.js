@@ -32,8 +32,10 @@ export async function bootEngine({ zipUrl = "./dist/tla_engine.zip" } = {}) {
     bridge: pyodide.pyimport("tla.web_bridge"),
     movement: pyodide.pyimport("tla.movement"),
     battle: pyodide.pyimport("tla.battle"),
+    production: pyodide.pyimport("tla.production"),
     turnManagerModule: pyodide.pyimport("tla.turn_manager"),
     hexgrid: pyodide.pyimport("tla.hexgrid"),
+    ship: pyodide.pyimport("tla.ship"),
     policyModule: pyodide.pyimport("tla.ai.policy"),
   };
 }
@@ -68,7 +70,7 @@ export function newGame(engine, configData, seed) {
   return finishNewGame(engine, gameState);
 }
 
-// payload: the exact {board, ships, next_ship_id} shape
+// payload: the exact {board, ships, next_ship_id, next_display_number} shape
 // tla.web_bridge.new_game_payload produces -- typically handed over from
 // a map-generation Web Worker (see web/js/map_worker.js), which ran that
 // same call on its own thread so its own retry loop (map generation's
@@ -82,11 +84,13 @@ export function newGameFromPayload(engine, configData, payload) {
   const boardPy = engine.pyodide.toPy(payload.board);
   const shipsPy = engine.pyodide.toPy(payload.ships);
   const nextIdPy = engine.pyodide.toPy(payload.next_ship_id);
-  const gameState = engine.bridge.game_state_from_dict(config, boardPy, shipsPy, nextIdPy);
+  const nextDisplayNumberPy = engine.pyodide.toPy(payload.next_display_number);
+  const gameState = engine.bridge.game_state_from_dict(config, boardPy, shipsPy, nextIdPy, nextDisplayNumberPy);
   config.destroy();
   boardPy.destroy();
   shipsPy.destroy();
   nextIdPy.destroy();
+  nextDisplayNumberPy.destroy();
   return finishNewGame(engine, gameState);
 }
 
@@ -96,9 +100,9 @@ export function newGameFromPayload(engine, configData, payload) {
 // plays on the exact map/fleet/config the host generated rather than a
 // second, possibly-different one of its own. Rebuilds via
 // tla.web_bridge.game_state_from_initial_record, which also derives
-// next_ship_id itself (not part of the record -- see that function's own
-// docstring), so there's no separate payload for it here the way
-// newGameFromPayload needs.
+// next_ship_id/next_display_number itself (neither is part of the
+// record -- see that function's own docstring), so there's no separate
+// payload for it here the way newGameFromPayload needs.
 export function newGameFromInitialRecord(engine, record) {
   const recordPy = engine.pyodide.toPy(record);
   const gameState = engine.bridge.game_state_from_initial_record(recordPy);
@@ -167,4 +171,25 @@ export function shipAt(engine, gameState, q, r) {
   const ship = gameState.ship_at(coord);
   coord.destroy();
   return ship ?? null;
+}
+
+// Records the player's dry-dock pick for a port (see tla.production.
+// choose_production) -- kindValue is a plain ShipKind string, e.g.
+// "destroyer", matching SHIP_ABBREVIATIONS' keys and cfg.ship_stats'.
+export function choosePortProduction(engine, gameState, player, q, r, kindValue) {
+  const coord = engine.hexgrid.AxialCoord(q, r);
+  const kind = engine.ship.ShipKind(kindValue);
+  try {
+    engine.production.choose_production(gameState, player, coord, kind);
+  } finally {
+    coord.destroy();
+    kind.destroy();
+  }
+}
+
+// AI/default path: cycles the shared build_order (or build_order_by_player)
+// across every eligible port for `player` -- see tla.production.
+// auto_choose_production.
+export function autoChooseProduction(engine, gameState, player) {
+  engine.production.auto_choose_production(gameState, player);
 }

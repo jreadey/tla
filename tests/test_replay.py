@@ -3,7 +3,7 @@ import json
 from tla.ai.task_force import GoalKind, TaskForce, TaskForceGoal
 from tla.board import Board
 from tla.config import Config
-from tla.game_state import BattleLogEntry, GameState, MoveLogEntry, TurnPhase, TurnStats
+from tla.game_state import BattleLogEntry, GameState, MoveLogEntry, PortProduction, TurnPhase, TurnStats
 from tla.hexgrid import AxialCoord
 from tla.replay import (
     ReplayWriter,
@@ -12,6 +12,8 @@ from tla.replay import (
     _enemy_beliefs_dict,
     _move_log_entry_dict,
     _port_dict,
+    _port_production_dict,
+    _port_productions,
     _posture_dict,
     _ship_dict,
     _task_force_dict,
@@ -58,6 +60,7 @@ def test_ship_dict_encodes_position_and_fields():
         "hp": 5,
         "surfaced": False,
         "movement_remaining": 2,
+        "display_number": 0,
     }
 
 
@@ -94,6 +97,38 @@ def test_port_dict_uses_display_owner():
     data = _port_dict(tile)
 
     assert data["display_owner"] == PLAYER_B
+
+
+def test_port_production_dict_encodes_a_choice():
+    production = PortProduction(next_index=2, points=5, current_choice=ShipKind.DESTROYER)
+
+    data = _port_production_dict(production)
+
+    assert data == {"next_index": 2, "points": 5, "current_choice": "destroyer"}
+
+
+def test_port_production_dict_encodes_no_choice_as_none():
+    production = PortProduction(next_index=1, points=0)
+
+    data = _port_production_dict(production)
+
+    assert data["current_choice"] is None
+
+
+def test_port_productions_keyed_by_player_then_coord_and_omits_fresh_ports():
+    gs = _game_state()
+    gs.players[PLAYER_A].port_production[AxialCoord(0, 0)] = PortProduction(
+        next_index=0, points=3, current_choice=ShipKind.BATTLESHIP
+    )
+    # PLAYER_B has no entries at all -- equivalent to every one of their
+    # ports being a fresh, idle dock, so nothing to transmit for them.
+
+    data = _port_productions(gs)
+
+    assert data == {
+        "1": {"0,0": {"next_index": 0, "points": 3, "current_choice": "battleship"}},
+        "2": {},
+    }
 
 
 def test_turn_stats_dict_converts_keys_and_ship_kinds():
@@ -213,6 +248,46 @@ def test_write_half_turn_captures_current_state(tmp_path):
     ship_1 = next(s for s in record["ships"] if s["id"] == 1)
     assert ship_1["hp"] == 3
     assert record["task_forces"] == []  # omitted -- human-only or caller doesn't care
+
+
+def test_write_half_turn_includes_port_production_for_both_players(tmp_path):
+    gs = _game_state()
+    path = tmp_path / "replay.jsonl"
+    writer = ReplayWriter(path)
+    writer.write_initial(gs)
+
+    gs.players[PLAYER_A].port_production[AxialCoord(0, 0)] = PortProduction(
+        points=2, current_choice=ShipKind.DESTROYER
+    )
+    writer.write_half_turn(gs, phase=TurnPhase.MOVE_A, player=PLAYER_A)
+
+    record = json.loads(path.read_text().splitlines()[1])
+    assert record["port_production"]["1"]["0,0"] == {
+        "next_index": 0,
+        "points": 2,
+        "current_choice": "destroyer",
+    }
+    assert record["port_production"]["2"] == {}
+
+
+def test_write_final_includes_port_production(tmp_path):
+    gs = _game_state()
+    path = tmp_path / "replay.jsonl"
+    writer = ReplayWriter(path)
+    writer.write_initial(gs)
+
+    gs.players[PLAYER_B].port_production[AxialCoord(0, 0)] = PortProduction(
+        points=4, current_choice=ShipKind.SUBMARINE
+    )
+    gs.winner = PLAYER_B
+    writer.write_final(gs)
+
+    final_record = json.loads(path.read_text().splitlines()[1])
+    assert final_record["port_production"]["2"]["0,0"] == {
+        "next_index": 0,
+        "points": 4,
+        "current_choice": "submarine",
+    }
 
 
 def test_write_half_turn_includes_task_forces_when_given(tmp_path):
@@ -450,6 +525,8 @@ def test_battle_log_entry_dict_encodes_all_fields():
         defender_id=2,
         defender_kind=ShipKind.CRUISER,
         defender_owner=PLAYER_B,
+        attacker_display_number=1,
+        defender_display_number=2,
         battle_hex=AxialCoord(3, -1),
         damage_to_defender=5,
         damage_to_attacker=2,
@@ -470,6 +547,8 @@ def test_battle_log_entry_dict_encodes_all_fields():
         "defender_id": 2,
         "defender_kind": "cruiser",
         "defender_owner": PLAYER_B,
+        "attacker_display_number": 1,
+        "defender_display_number": 2,
         "battle_hex": [3, -1],
         "damage_to_defender": 5,
         "damage_to_attacker": 2,
@@ -496,6 +575,8 @@ def test_write_half_turn_includes_battle_log(tmp_path):
             defender_id=2,
             defender_kind=ShipKind.CARRIER,
             defender_owner=PLAYER_B,
+            attacker_display_number=1,
+            defender_display_number=2,
             battle_hex=AxialCoord(1, 0),
             damage_to_defender=4,
             damage_to_attacker=1,
@@ -540,6 +621,8 @@ def test_write_final_includes_battle_log(tmp_path):
             defender_id=2,
             defender_kind=ShipKind.CARRIER,
             defender_owner=PLAYER_B,
+            attacker_display_number=1,
+            defender_display_number=2,
             battle_hex=AxialCoord(1, 0),
             damage_to_defender=4,
             damage_to_attacker=1,

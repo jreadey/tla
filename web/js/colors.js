@@ -98,6 +98,16 @@ export const TOAST_BG = "rgba(20, 20, 20, 0.86)";
 export const TOAST_BORDER = "rgb(200, 170, 60)";
 export const TOAST_SECONDS = 4.0;
 
+// Covers the whole canvas while waiting on the *other* real seat's own
+// move in a multiplayer game (see game.js's isRemoteTurnActive) -- that
+// wait has no animation of its own (unlike an AI's turn, which visibly
+// steps ship-by-ship), so without this the board just sits there with
+// nothing to show anything is actually happening. Translucent, not
+// opaque -- the board/scoreboard/timer stay legible underneath, just
+// visibly inert; the status line (a DOM element, not drawn on this
+// canvas) stays at full brightness on top of it either way.
+export const REMOTE_WAIT_DIM_COLOR = "rgba(0, 0, 0, 0.55)";
+
 export const HELP_FADE = "rgba(0, 0, 0, 0.7)";
 export const HELP_PANEL_BG = "rgba(18, 18, 18, 0.98)";
 export const HELP_PANEL_BORDER = "rgb(200, 170, 60)";

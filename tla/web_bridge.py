@@ -29,18 +29,22 @@ from tla.config import (
     ShipStatsConfig,
     SoundConfig,
     TimerConfig,
+    TrainingConfig,
 )
 from tla.fow import is_hidden, visible_hexes_for
 from tla.game_state import (
     BattleLogEntry,
     GameState,
     MoveLogEntry,
+    PortProduction,
     TurnStats,
     new_game,
+    next_display_number_after,
     next_ship_id_after,
 )
 from tla.hexgrid import AxialCoord
 from tla.mapgen import resolve_seed
+from tla.production import port_status
 from tla.replay import (
     _battle_log_entry_dict,
     _config_dict,
@@ -52,7 +56,7 @@ from tla.replay import (
     initial_record,
 )
 from tla.ship import Ship, ShipKind, ShipStats
-from tla.tile import PlayerId, Tile, TerrainType
+from tla.tile import PLAYER_A, PLAYER_B, PlayerId, Tile, TerrainType
 
 
 def config_dict(game_state: GameState) -> dict:
@@ -91,10 +95,12 @@ def turn_dict(game_state: GameState) -> dict:
     docstring on why it covers both halves of the turn at once), this
     half-turn's resolved combat rounds so far (for attack/toast
     detection -- cleared every half-turn same as `GameState.battle_log`
-    itself), and the current mover's own port-production progress (for the
-    read-only port panel -- `tla.rendering.game_view._selected_port_progress`
-    reads this same `gs.players[gs.current_player].port_production`,
-    keyed here by `"q,r"` string since a tuple can't be a JSON object key)."""
+    itself), and *every* port's current dry-dock status (`tla.production.
+    port_status`, friendly and enemy alike -- "each port has a spy that
+    can report back", not just the current mover's own ports the way this
+    used to be, since the web UI's port panel can now spy on an enemy
+    port too, same as the desktop's; keyed here by `"q,r"` string since a
+    tuple can't be a JSON object key)."""
     gs = game_state
     return {
         "current_player": gs.current_player,
@@ -108,10 +114,29 @@ def turn_dict(game_state: GameState) -> dict:
         ],
         "turn_stats": _turn_stats_dict(gs.turn_stats),
         "battle_log": [_battle_log_entry_dict(e) for e in gs.battle_log],
-        "port_production": {
-            f"{coord.q},{coord.r}": {"next_index": pp.next_index, "points": pp.points}
-            for coord, pp in gs.players[gs.current_player].port_production.items()
+        "port_status": {
+            f"{tile.coord.q},{tile.coord.r}": _port_status_dict(port_status(gs, tile.coord))
+            for tile in gs.board.tiles.values()
+            if tile.is_port
         },
+    }
+
+
+def _port_status_dict(status) -> dict:
+    """JSON-safe form of a `tla.production.PortStatus` -- `status` is
+    never `None` here (`turn_dict` only ever calls this for a real port's
+    own coord)."""
+    return {
+        "owner": status.owner,
+        "controller": status.controller,
+        "points": status.points,
+        "building": status.building.value if status.building is not None else None,
+        "building_cost": status.building_cost,
+        "repairing_ship_id": status.repairing_ship_id,
+        "repairing_kind": status.repairing_kind.value if status.repairing_kind is not None else None,
+        "repairing_hp": status.repairing_hp,
+        "repairing_max_hp": status.repairing_max_hp,
+        "build_ready_blocked": status.build_ready_blocked,
     }
 
 
@@ -130,6 +155,26 @@ def hidden_ship_ids_dict(game_state: GameState, player: PlayerId) -> list[int]:
     not a `tla.fow` one) apply it themselves on top of this list."""
     visible = visible_hexes_for(game_state, player)
     return [ship.id for ship in game_state.ships.values() if is_hidden(player, ship, visible)]
+
+
+def _next_display_number_dict(next_display_number: dict[tuple[PlayerId, ShipKind], int]) -> dict:
+    """JSON-safe encoding of `GameState.next_display_number` (a tuple-
+    keyed dict, which JSON can't represent directly) -- nested by player
+    then ship kind, same shape `_config_dict` already uses for other
+    per-player-per-kind maps (e.g. `fleet.counts_by_player`)."""
+    data: dict[str, dict[str, int]] = {str(PLAYER_A): {}, str(PLAYER_B): {}}
+    for (player, kind), number in next_display_number.items():
+        data[str(player)][kind.value] = number
+    return data
+
+
+def _next_display_number_from_dict(data: dict) -> dict[tuple[PlayerId, ShipKind], int]:
+    """Inverse of `_next_display_number_dict`."""
+    return {
+        (int(player), ShipKind(kind_name)): number
+        for player, kinds in data.items()
+        for kind_name, number in kinds.items()
+    }
 
 
 def new_game_payload(config: Config, seed: int | None) -> dict:
@@ -156,13 +201,21 @@ def new_game_payload(config: Config, seed: int | None) -> dict:
         "board": board_dict(game_state),
         "ships": ships_dict(game_state),
         "next_ship_id": {str(player): sid for player, sid in game_state.next_ship_id.items()},
+        "next_display_number": _next_display_number_dict(game_state.next_display_number),
         "seed": resolved_seed,
     }
 
 
-def game_state_from_dict(config: Config, board_data: dict, ships_data: list[dict], next_ship_id_data: dict) -> GameState:
-    """Inverse of `new_game_payload`'s board/ships/next_ship_id shape --
-    rebuilds a real, live `GameState` from it. Only ever called
+def game_state_from_dict(
+    config: Config,
+    board_data: dict,
+    ships_data: list[dict],
+    next_ship_id_data: dict,
+    next_display_number_data: dict,
+) -> GameState:
+    """Inverse of `new_game_payload`'s board/ships/next_ship_id/
+    next_display_number shape -- rebuilds a real, live `GameState` from
+    it. Only ever called
     immediately after a fresh `new_game()`'s own result (via that exact
     round trip, see `web/js/map_worker.js`), so every other `GameState`
     field is correct left at its dataclass default (current_player=
@@ -205,10 +258,21 @@ def game_state_from_dict(config: Config, board_data: dict, ships_data: list[dict
             current_hp=ship_data["hp"],
             surfaced=ship_data["surfaced"],
             movement_remaining=ship_data["movement_remaining"],
+            # Older records (written before this field existed) simply
+            # default to 0 -- a ship whose own UI callsign was never
+            # assigned shows a plain "0" rather than erroring.
+            display_number=ship_data.get("display_number", 0),
         )
 
     next_ship_id = {int(player): sid for player, sid in next_ship_id_data.items()}
-    return GameState(config=config, board=board, ships=ships, next_ship_id=next_ship_id)
+    next_display_number = _next_display_number_from_dict(next_display_number_data)
+    return GameState(
+        config=config,
+        board=board,
+        ships=ships,
+        next_ship_id=next_ship_id,
+        next_display_number=next_display_number,
+    )
 
 
 def config_from_full_dict(data: dict) -> Config:
@@ -256,6 +320,7 @@ def config_from_full_dict(data: dict) -> Config:
         ai=AiConfig(**data["ai"]),
         sound=SoundConfig(**data["sound"]),
         timer=TimerConfig(**data["timer"]),
+        training=TrainingConfig(**data["training"]),
         # Round-tripped through JSON (Supabase's jsonb column) since this
         # record was written, so these keys arrived back as strings, not
         # the ints Config.player_kinds actually uses.
@@ -269,14 +334,17 @@ def game_state_from_initial_record(record: dict) -> GameState:
     multiplayer-joining seat calls instead of `new_game`, so both sides
     play on the exact same map and starting fleet the host generated,
     not two independently-generated ones. Reuses `game_state_from_dict`
-    for the board/ships half of the work; `next_ship_id` isn't part of
-    the record at all (nothing's been produced yet at this point in any
-    game, so it's fully determined by the starting ships alone -- see
-    `tla.game_state.next_ship_id_after`), so it's derived fresh afterward
-    rather than threading a dummy value through `game_state_from_dict`."""
+    for the board/ships half of the work; neither `next_ship_id` nor
+    `next_display_number` is part of the record at all (nothing's been
+    produced yet at this point in any game, so both are fully determined
+    by the starting ships alone -- see `tla.game_state.
+    next_ship_id_after`/`next_display_number_after`), so they're derived
+    fresh afterward rather than threading dummy values through
+    `game_state_from_dict`."""
     config = config_from_full_dict(record["config"])
-    game_state = game_state_from_dict(config, record["board"], record["ships"], {})
+    game_state = game_state_from_dict(config, record["board"], record["ships"], {}, {})
     game_state.next_ship_id = next_ship_id_after(game_state.ships)
+    game_state.next_display_number = next_display_number_after(game_state.ships)
     return game_state
 
 
@@ -294,7 +362,21 @@ def apply_remote_record(game_state: GameState, record: dict) -> None:
     sunk-crossbars/spotted-ship UI all work the same way they already do
     for locally-resolved combat, since every one of them is just reading
     these same `GameState` fields regardless of where they came from --
-    this half-turn's `turn_stats`/`battle_log`/`move_log` too.
+    this half-turn's `turn_stats`/`battle_log`/`move_log` too -- and now
+    also both players' `port_production` (see `tla.replay.
+    _port_productions`), so a human player's own dry-dock choice
+    (`tla.production.choose_production`, no deterministic rotation to
+    fall back on the way an AI's `auto_choose_production` has) is
+    reflected here before the *other* seat's own local
+    `run_production` call ever runs, same as every other kind of
+    choice this absorbs. Replaces each player's entire `port_production`
+    dict outright rather than merging it -- the sender's dump is the
+    complete, authoritative state at this exact instant (a port missing
+    from it is a fresh, idle dock, same as a missing dict entry always
+    means -- see `PortProduction`'s own docstring), so this also picks
+    up a capture-driven reset (`tla.production.handle_port_capture`)
+    that happened entirely on the mover's own client, to a port that
+    isn't even this half-turn's mover's own.
 
     Deliberately does not touch `turn_number`/`phase`/`current_player`,
     or run production -- the caller (web/js/game.js) is responsible for
@@ -303,12 +385,13 @@ def apply_remote_record(game_state: GameState, record: dict) -> None:
     already made. Since that call is a pure function of `game_state`'s
     own fields (board/ships/each player's port_production progress) with
     no randomness anywhere in it, and this function has just brought
-    ships/ports into agreement with what the mover's call already saw,
-    calling it here independently is guaranteed to produce the identical
-    phase/turn_number/current_player and any newly-produced ships the
-    mover's own call did -- without this record (or any record) ever
-    needing to carry that result explicitly. A `final` record needs no
-    such call -- the game is simply over."""
+    ships/ports/port_production into agreement with what the mover's
+    call already saw, calling it here independently is guaranteed to
+    produce the identical phase/turn_number/current_player and any
+    newly-produced ships the mover's own call did -- without this
+    record (or any record) ever needing to carry that result
+    explicitly. A `final` record needs no such call -- the game is
+    simply over."""
     ships: dict[int, Ship] = {}
     for ship_data in record["ships"]:
         ships[ship_data["id"]] = Ship(
@@ -319,6 +402,7 @@ def apply_remote_record(game_state: GameState, record: dict) -> None:
             current_hp=ship_data["hp"],
             surfaced=ship_data["surfaced"],
             movement_remaining=ship_data["movement_remaining"],
+            display_number=ship_data.get("display_number", 0),
         )
     game_state.ships = ships
 
@@ -329,11 +413,31 @@ def apply_remote_record(game_state: GameState, record: dict) -> None:
     for player, sid in synced_next.items():
         game_state.next_ship_id[player] = max(game_state.next_ship_id.get(player, sid), sid)
 
+    # Same reasoning as next_ship_id just above, one counter per (owner,
+    # kind) pair instead of one shared across all of them.
+    synced_next_display = next_display_number_after(ships)
+    for key, number in synced_next_display.items():
+        game_state.next_display_number[key] = max(game_state.next_display_number.get(key, number), number)
+
     for port_data in record["ports"]:
         coord = AxialCoord(*port_data["coord"])
         tile = game_state.board.tiles[coord]
         tile.port_owner = port_data["port_owner"]
         tile.port_controller = port_data["port_controller"]
+
+    # Older records (written before this field existed) simply have
+    # nothing to absorb here -- a no-op, not an error.
+    for player_str, ports in record.get("port_production", {}).items():
+        game_state.players[int(player_str)].port_production = {
+            AxialCoord(*(int(part) for part in coord_str.split(","))): PortProduction(
+                next_index=production["next_index"],
+                points=production["points"],
+                current_choice=(
+                    ShipKind(production["current_choice"]) if production["current_choice"] is not None else None
+                ),
+            )
+            for coord_str, production in ports.items()
+        }
 
     game_state.turn_stats = {
         int(player): TurnStats(
@@ -351,6 +455,8 @@ def apply_remote_record(game_state: GameState, record: dict) -> None:
             defender_id=e["defender_id"],
             defender_kind=ShipKind(e["defender_kind"]),
             defender_owner=e["defender_owner"],
+            attacker_display_number=e.get("attacker_display_number", e["attacker_id"]),
+            defender_display_number=e.get("defender_display_number", e["defender_id"]),
             battle_hex=AxialCoord(*e["battle_hex"]),
             damage_to_defender=e["damage_to_defender"],
             damage_to_attacker=e["damage_to_attacker"],

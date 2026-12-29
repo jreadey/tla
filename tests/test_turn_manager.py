@@ -2,6 +2,7 @@ from tla.board import Board
 from tla.config import Config, ProductionConfig
 from tla.game_state import GameState, TurnPhase
 from tla.hexgrid import AxialCoord
+from tla.production import choose_production
 from tla.ship import Ship, ShipKind
 from tla.tile import PLAYER_A, PLAYER_B, Tile, TerrainType
 from tla.turn_manager import TurnManager
@@ -74,13 +75,15 @@ def test_end_movement_phase_runs_production_for_both_players():
     port_a, port_b = AxialCoord(0, 0), AxialCoord(4, 0)
     board.tiles[port_a] = Tile(coord=port_a, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_A)
     board.tiles[port_b] = Tile(coord=port_b, terrain=TerrainType.LAND, is_port=True, port_owner=PLAYER_B)
-    # points_per_turn=20 covers even the build order's most expensive kind
-    # (10) in one turn -- production is now fully automatic, no order() to
-    # call, so this just needs to guarantee an immediate spawn regardless
-    # of which kind is first in the sequence.
+    # points_per_turn=20 covers even the most expensive kind (10) in one
+    # turn -- production is player-chosen now, so each side picks
+    # something for their own free dry dock before ending movement, same
+    # as a real UI's end-of-movement prompt would.
     config = Config(production=ProductionConfig(points_per_turn=20))
     gs = GameState(config=config, board=board, ships={})
     manager = TurnManager(gs)
+    choose_production(gs, PLAYER_A, port_a, ShipKind.BATTLESHIP)
+    choose_production(gs, PLAYER_B, port_b, ShipKind.BATTLESHIP)
 
     manager.end_movement_phase()  # A -> B
     manager.end_movement_phase()  # B -> production for both -> new turn

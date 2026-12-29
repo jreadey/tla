@@ -142,11 +142,19 @@ class ProductionConfig:
     # shared budget split across ports, so a player's total production
     # scales with how many ports they control.
     points_per_turn: int = 5
-    # Every port -- either player's, human or AI -- automatically builds
-    # from this same fixed sequence, repeating once it reaches the end;
-    # there is no player choice of what to build (see tla.production).
-    # A captured port's progress through the sequence resets to the start
-    # for its new controller (see tla.production.handle_port_capture).
+    # A port's own dry dock is normally a player's explicit choice (see
+    # tla.production.choose_production) -- this is only the AI/default
+    # fallback pool for an eligible port: tla.production.
+    # auto_choose_production picks one kind at random each time, weighted
+    # by that kind's own cost so cheaper kinds are picked more often --
+    # every kind in this list ends up with roughly the same total points
+    # spent on it over time, not roughly the same number of picks (e.g. a
+    # Patrol Boat costing a tenth of a Battleship gets built roughly ten
+    # times as often). Not responsive to the opponent's own fleet or
+    # production in any way -- still a fixed, context-free pool, just
+    # randomized instead of a round-robin order (the name "build_order"
+    # predates that and is now a misnomer, kept only because it's also
+    # the on-disk config/replay JSON key).
     build_order: list[ShipKind] = field(
         default_factory=lambda: [
             ShipKind.BATTLESHIP,
@@ -197,6 +205,21 @@ class FowConfig:
     # one of their own aircraft carriers -- both see further than a
     # regular ship does.
     port_and_carrier_visibility_radius: int = 4
+
+
+@dataclass
+class TrainingConfig:
+    """First-time-player aids -- off by default, so a returning player's
+    experience is unchanged. When enabled: hovering any hex shows a
+    plain-language explanation of what it is and why it matters (land
+    vs. sea vs. a port; a ship's own movement/surface-submerge rules),
+    and some notifications that are normally a brief, non-blocking toast
+    (see tla.rendering.game_view's/web/js/game.js's own Toast(s)) are
+    expanded into a modal message the player has to read and dismiss
+    instead -- see each renderer's own training-mode call sites for
+    exactly which ones."""
+
+    enabled: bool = False
 
 
 @dataclass
@@ -882,6 +905,7 @@ class Config:
     ai: AiConfig = field(default_factory=AiConfig)
     sound: SoundConfig = field(default_factory=SoundConfig)
     timer: TimerConfig = field(default_factory=TimerConfig)
+    training: TrainingConfig = field(default_factory=TrainingConfig)
     # Which side each player is -- "human" (default) or "ai". Session/launch
     # configuration (who's driving each seat), not persisted game state --
     # see main.py's --ai flag and tla.rendering.game_view's use of this to
@@ -934,6 +958,7 @@ def _apply_overrides(base: Config, data: dict) -> Config:
     ai_cfg = replace(base.ai, **data.get("ai", {}))
     sound_cfg = replace(base.sound, **data.get("sound", {}))
     timer_cfg = replace(base.timer, **data.get("timer", {}))
+    training_cfg = replace(base.training, **data.get("training", {}))
 
     player_kinds = dict(base.player_kinds)
     for name, kind in data.get("player_kinds", {}).items():
@@ -972,5 +997,6 @@ def _apply_overrides(base: Config, data: dict) -> Config:
         ai=ai_cfg,
         sound=sound_cfg,
         timer=timer_cfg,
+        training=training_cfg,
         player_kinds=player_kinds,
     )

@@ -13,8 +13,6 @@ import arcade
 
 from tla.ai.policy import NaivePolicy
 from tla.battle import RoundResult, apply_battle_outcome, resolve_round
-from tla.elevation import marching_squares_segments
-from tla.mapgen import filter_islet_contours, prune_coastline_excursions
 from tla.fow import is_hidden, visible_hexes_for
 from tla.game_state import BattleLogEntry, GameState, TurnPhase
 from tla.hexgrid import AxialCoord, axial_to_pixel, pixel_to_axial
@@ -25,6 +23,13 @@ from tla.movement import (
     toggle_submarine_state,
     validate_path,
 )
+from tla.production import (
+    PortStatus,
+    auto_choose_production,
+    choose_production,
+    eligible_ports_for_choice,
+    port_status,
+)
 from tla.replay import ReplayWriter
 from tla.supabase_sink import SupabaseSink
 from tla.rendering.hex_render import (
@@ -34,7 +39,6 @@ from tla.rendering.hex_render import (
     RANGE_PREVIEW_COLOR,
     board_pixel_bounds,
     draw_board,
-    draw_contour,
     draw_explosion,
     draw_hex_highlight,
     draw_ships,
@@ -44,7 +48,7 @@ from tla.rendering.replay_view import ReplayView
 from tla.rendering.ship_glyphs import draw_ship_glyph
 from tla.rendering.sound import play as play_sound
 from tla.ship import Ship, ShipKind
-from tla.tile import PLAYER_A, PLAYER_B, PlayerId
+from tla.tile import PLAYER_A, PLAYER_B, PlayerId, TerrainType, Tile
 from tla.turn_manager import TurnManager
 
 PORT_PANEL_BG_COLOR = (25, 25, 25, 235)
@@ -53,10 +57,33 @@ PORT_PANEL_ICON_HEX_SIZE = 32.0
 PORT_PANEL_MARGIN = 14.0
 PORT_PANEL_ICON_ROW_HEIGHT = 92.0
 PORT_PANEL_HEADER_HEIGHT = 44.0
-# The panel is always exactly one glyph wide (a port's build-in-progress is
-# a single, automatic, non-interactive value -- see tla.production) --
-# this just keeps the title ("Port Production") from feeling cramped.
+# The panel is always exactly one glyph wide (a port's current dry-dock
+# contents -- see tla.production.port_status -- is shown read-only here;
+# choosing happens separately, via the end-of-movement picker below, not
+# by clicking this panel) -- this just keeps the title from feeling
+# cramped. Works for *any* port, friendly or enemy -- "each port has a
+# spy that can report back."
 PORT_PANEL_MIN_WIDTH = 230.0
+
+# The end-of-movement "choose what to build" picker (see
+# _end_movement_phase/_advance_production_prompt) -- one slot per
+# ShipKind plus a trailing Skip slot, in a row across the bottom of the
+# screen. Deliberately separate sizing from PORT_PANEL_* above: that
+# panel is a single large glyph, this is several small ones side by side.
+PRODUCTION_PICKER_KINDS: list[ShipKind] = [
+    ShipKind.BATTLESHIP,
+    ShipKind.CARRIER,
+    ShipKind.CRUISER,
+    ShipKind.DESTROYER,
+    ShipKind.SUBMARINE,
+    ShipKind.PATROL_BOAT,
+]
+PRODUCTION_PICKER_BG_COLOR = (25, 25, 25, 235)
+PRODUCTION_PICKER_SLOT_BOX = 72.0
+PRODUCTION_PICKER_ICON_HEX_SIZE = 20.0
+PRODUCTION_PICKER_MARGIN = 14.0
+PRODUCTION_PICKER_ROW_HEIGHT = 80.0
+PRODUCTION_PICKER_HEADER_HEIGHT = 44.0
 
 # Scoreboard (ship count / lost / total HP, both sides) -- see
 # _draw_scoreboard/_scoreboard_geometry. Full ground truth for both
@@ -75,12 +102,20 @@ SCOREBOARD_LINE_HEIGHT = 20.0
 SCOREBOARD_PADDING = 10.0
 SCOREBOARD_MARGIN = 14.0
 # Two-column layout: this much of the width is the row-label column
-# ("Ships"/"Lost"/"HP"); the rest splits evenly between Player A's and
-# Player B's own value columns. 1 (header strip) + 1 (column-header row,
-# "Player A"/"Player B") + 3 (one per stat) rows total.
+# ("Ships"/"Lost"/"HP"/"Details"); the rest splits evenly between Player
+# A's and Player B's own value columns. 1 (header strip) + 1 (column-
+# header row, "Player A"/"Player B") + 3 (one per stat) + 1 (Details
+# buttons) rows total.
 SCOREBOARD_LABEL_COL_WIDTH = 55.0
-# 1 (the "Player A"/"Player B" column-header row) + 3 (one per stat).
-SCOREBOARD_ROWS = 4
+# 1 (the "Player A"/"Player B" column-header row) + 3 (one per stat) +
+# 1 (the Details row -- see _scoreboard_details_button_rect).
+SCOREBOARD_ROWS = 5
+# "Details" row button -- opens ship_details_open for that column's
+# player (see _point_in_scoreboard_details_button/_draw_scoreboard).
+SCOREBOARD_DETAILS_BUTTON_WIDTH = 64.0
+SCOREBOARD_DETAILS_BUTTON_HEIGHT = 18.0
+SCOREBOARD_DETAILS_BUTTON_BG_COLOR = (60, 60, 60, 235)
+SCOREBOARD_DETAILS_BUTTON_HOVER_BG_COLOR = (85, 85, 85, 235)
 # The surrender ("white flag") icon lives in the header strip itself now
 # (see _draw_scoreboard_flag/_scoreboard_flag_rect), next to the title --
 # not a dedicated row of its own, so collapsing the panel down to just
@@ -93,6 +128,25 @@ SCOREBOARD_FLAG_HOVER_BG_COLOR = (70, 70, 70, 220)
 # is a constant string, and there's slack either side regardless.
 SCOREBOARD_FLAG_LEFT_OFFSET = 135.0
 SCOREBOARD_TOGGLE_SIZE = 16.0
+
+# Ship-details modal (see ship_details_open/_draw_ship_details_overlay)
+# -- a scrollable per-player list of every live ship's callsign and
+# current/undamaged HP ("BB1 8/12"), opened from the scoreboard's own
+# "Details" row (see _scoreboard_details_button_rect). Scroll position is
+# tracked in whole rows, not pixels, so there's never a partially-clipped
+# row to worry about drawing.
+SHIP_DETAILS_PANEL_WIDTH = 360.0
+SHIP_DETAILS_PANEL_PADDING = 20.0
+SHIP_DETAILS_TITLE_AREA_HEIGHT = 40.0
+SHIP_DETAILS_FOOTER_AREA_HEIGHT = 30.0
+SHIP_DETAILS_ROW_HEIGHT = 22.0
+SHIP_DETAILS_VISIBLE_ROWS = 16
+SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH = 3
+SHIP_DETAILS_BG_COLOR = (18, 18, 18, 250)
+SHIP_DETAILS_BORDER_COLOR = (200, 170, 60)
+SHIP_DETAILS_TITLE_COLOR = arcade.color.WHITE
+SHIP_DETAILS_TEXT_COLOR = (220, 220, 220)
+SHIP_DETAILS_FOOTER_COLOR = (150, 150, 150)
 
 
 @dataclass
@@ -193,8 +247,23 @@ TOOLTIP_PADDING = 10
 TOOLTIP_LINE_HEIGHT = 18
 TOOLTIP_WIDTH = 170
 TOOLTIP_OFFSET = 16
+# Initial size of the reusable arcade.Text pool (_draw_tooltip grows it
+# on demand if a tooltip ever needs more lines than this -- training
+# mode's wrapped explanation lines vary with ship stats/wording, so
+# there's no safe fixed cap to count up front). Covers the common case:
 # Title, Movement, HP, Damage, and one of (ASW | Surfaced/Submerged).
 TOOLTIP_MAX_LINES = 5
+# Training mode only (config.training.enabled) -- a wider tooltip box so
+# the extra plain-language explanation (see _training_ship_explanation/
+# _training_terrain_explanation) has room to wrap into a few short lines
+# instead of one very long one. No cheap way to measure arcade.Text width
+# before it's actually laid out, so wrapping uses a per-character
+# estimate instead (see TOOLTIP_CHAR_WIDTH_ESTIMATE just below).
+TRAINING_TOOLTIP_WIDTH = 260
+TOOLTIP_CHAR_WIDTH_ESTIMATE = 7.0
+# Neutral (nobody's hex) tooltip bar color for a hovered land/sea tile --
+# see _draw_terrain_tooltip.
+TERRAIN_TOOLTIP_BAR_COLOR = (150, 150, 150)
 
 SUNK_BG_COLOR = (40, 10, 10, 235)
 SUNK_BORDER_COLOR = (220, 60, 60)
@@ -214,6 +283,17 @@ ATTACK_TEXT_COLOR = arcade.color.WHITE
 SURRENDER_BG_COLOR = (40, 30, 5, 235)
 SURRENDER_BORDER_COLOR = (230, 170, 40)
 SURRENDER_TEXT_COLOR = arcade.color.WHITE
+
+# Training mode's expanded notifications (see pending_training_messages/
+# _draw_training_message_overlay) -- same gold "toast" palette as the
+# plain, non-blocking Toast this replaces in training mode, since it's
+# the same underlying event, just promoted to a modal the player has to
+# read and dismiss. Up to 3 wrapped lines (see _wrap_tooltip_text) plus a
+# trailing "(press any key)" footer line.
+TRAINING_MESSAGE_BOX_WIDTH = 600
+TRAINING_MESSAGE_PADDING = 18
+TRAINING_MESSAGE_LINE_HEIGHT = 24
+TRAINING_MESSAGE_MAX_LINES = 4
 
 # Turn timer (see TimerConfig.seconds/turn_timer_remaining/_draw_turn_
 # timer) -- a clock face whose hand sweeps clockwise from 12 o'clock
@@ -345,12 +425,16 @@ HELP_CONTROLS_TEXT = (
     "\n"
     "TURNS & COMBAT\n"
     "  Enter: end your move phase, or continue a battle round\n"
+    "  (ends automatically once every ship of yours is out of movement)\n"
     "  Escape: retreat from a battle, cancel a drag, or close a panel\n"
     "  Move a ship onto an enemy ship to attack it\n"
     "  T: surface/submerge a hovered submarine (before it moves this turn)\n"
     "\n"
     "PORTS & WINNING\n"
-    "  Click a port you control to see its production queue\n"
+    "  Click any port -- yours or the enemy's -- to spy on what its\n"
+    "  dry dock is building or repairing\n"
+    "  When one of your own ports' dry docks is free, you'll be asked\n"
+    "  what to build there as your move phase ends (Escape skips it)\n"
     "  Capture an enemy port by moving a ship onto it\n"
     "  Win by sinking the enemy's whole fleet, or by holding every port\n"
     "  on the map for one full turn running\n"
@@ -358,6 +442,43 @@ HELP_CONTROLS_TEXT = (
     "OTHER\n"
     "  Q, or the flag icon by the scoreboard: surrender\n"
     "  H: toggle this help screen"
+)
+
+# Intro overlay (see intro_open/_draw_intro_overlay) -- training mode's
+# welcome screen, shown once at the very start of a game with
+# config.training.enabled (see __init__), dismissed by any key or click
+# (see on_key_press/on_mouse_press). Same dim-the-board look as the help
+# overlay, reusing its fade color; its own panel is just large enough for
+# the wrapped welcome text below.
+INTRO_PANEL_BG_COLOR = HELP_PANEL_BG_COLOR
+INTRO_PANEL_BORDER_COLOR = HELP_PANEL_BORDER_COLOR
+INTRO_PANEL_WIDTH = 640.0
+INTRO_PANEL_HEIGHT = 480.0
+INTRO_PANEL_PADDING = 24.0
+INTRO_TITLE_COLOR = arcade.color.WHITE
+INTRO_TEXT_COLOR = (220, 220, 220)
+INTRO_FOOTER_COLOR = (150, 150, 150)
+INTRO_TITLE = "Welcome to Task Force"
+INTRO_TEXT = (
+    "Welcome to Task Force, the navy strategy game! Your goal is to maneuver your "
+    "fleet to either capture all the enemy ports (hexes with the red/green anchor "
+    "symbols) or sink all the other side's ships. Of course they'll be trying to do "
+    "the same to you, so the best strategy requires a careful combination of "
+    "defensive and offensive actions.\n"
+    "\n"
+    "There are six different ship types: Battleships, Carriers, Cruisers, "
+    "Destroyers, Submarines, and Patrol Boats. Each type has a unique set of "
+    "capabilities -- there's no one best type. In general a mixture of different "
+    "types will work better than say all destroyers or all battleships.\n"
+    "\n"
+    "Another important aspect of the game is that you don't always know where the "
+    "other side's ships are. You can only \"see\" hexes near the ports you control, "
+    "or next to your ships (4 hexes from a carrier, 1 hex for other ship types), so "
+    "assessing where the enemy's attack is likely to come from is important.\n"
+    "\n"
+    "Now it's time to weigh anchor and get to work. Info texts in the game and the "
+    "help screen will fill you in on any detailed information you may need. Good "
+    "hunting!"
 )
 
 
@@ -378,14 +499,6 @@ class GameView(arcade.View):
         self.game_state = game_state
         board = game_state.board
         self.hex_size = hex_size if hex_size is not None else board.hex_pixel_size
-
-        self.contour_segments = (
-            prune_coastline_excursions(
-                filter_islet_contours(marching_squares_segments(board.elevation), board), board
-            )
-            if board.elevation
-            else []
-        )
 
         min_x, min_y, max_x, max_y = board_pixel_bounds(board, self.hex_size)
         self._board_pixel_bounds = (min_x, min_y, max_x, max_y)
@@ -513,6 +626,14 @@ class GameView(arcade.View):
         # closing and reopening.
         self.help_open = show_help
         self.help_page = 0
+        # Training mode's welcome screen (see _draw_intro_overlay) -- shown
+        # once at the very start of a game with config.training.enabled,
+        # dismissed by any key or click (on_key_press/on_mouse_press),
+        # never reopened after that (no toggle key, unlike help_open).
+        # Checked even before help_open in every input/pause guard below,
+        # since it's the very first thing a training-mode player should
+        # see and nothing else should be reachable until it's dismissed.
+        self.intro_open: bool = game_state.config.training.enabled
         # Seconds left in the current human mover's own thinking-time
         # limit (see TimerConfig.seconds) -- None whenever no limit
         # applies right now: the timer is off entirely (seconds <= 0),
@@ -532,6 +653,13 @@ class GameView(arcade.View):
         # one is first seen. Keyed by viewer, since fog of war (and so
         # what's "new") can differ per player. See _update_spotted_ships.
         self._known_enemy_ship_ids: dict[PlayerId, set[int]] = {}
+        # Ports currently toasted as "fully funded but can't launch, the
+        # hex is occupied" (see _toast_blocked_production) -- so this only
+        # fires once per occurrence, not every single turn the same
+        # blocking ship keeps sitting there. Rebuilt fresh each call, so a
+        # port drops out (and a *future* occurrence fires again) the
+        # instant it stops being blocked.
+        self._production_blocked_notified: set[AxialCoord] = set()
         self._toasts: list[Toast] = []
         # Brief jagged bursts on a hex a ship just sank at -- see
         # Explosion/_spawn_explosion/_update_explosions/_draw_explosions.
@@ -586,24 +714,51 @@ class GameView(arcade.View):
         # (SUNK_MARK_FADE_PER_TURN) and is dropped once fully faded,
         # rather than the older single-turn snapshot this used to be.
         self._sunk_marks: dict[AxialCoord, SunkMark] = {}
-        # The empty friendly port currently showing its (read-only) production
-        # panel, if any -- opened by clicking it, closed by clicking
-        # elsewhere, Escape, or ending movement. There is nothing to choose
-        # here: every port automatically builds from the same fixed
-        # `ProductionConfig.build_order` (see tla.production) -- this just
-        # shows what it's currently building and its banked points.
+        # The port currently showing its (read-only) production panel, if
+        # any -- opened by clicking it, closed by clicking elsewhere,
+        # Escape, or ending movement. Works for *any* port, friendly or
+        # enemy (see tla.production.port_status) -- this panel never lets
+        # you choose anything; see pending_production_ports for that.
         self.selected_port: AxialCoord | None = None
+        # Queue of the current (human) mover's own eligible ports --
+        # dry-dock-free, see tla.production.eligible_ports_for_choice --
+        # still needing a build choice before this movement phase can
+        # actually end. The front of this list is whichever port's picker
+        # overlay is showing right now (see _draw_production_picker);
+        # empty means no choice is pending. Set up by _end_movement_phase,
+        # drained one port at a time by _resolve_production_prompt.
+        self.pending_production_ports: list[AxialCoord] = []
+        # Training-mode-only expanded notifications (e.g. "Enemy
+        # Battleship sighted!...") -- a modal queue, consumed one at a
+        # time (see on_key_press/on_mouse_press), same shape as
+        # pending_production_ports. Outside training mode this never
+        # fills; the same event instead pushes a plain, non-blocking
+        # Toast (see _update_spotted_ships).
+        self.pending_training_messages: list[str] = []
 
         self._held_pan_keys: set[int] = set()
         self._dragging = False
         self._mouse_screen_pos = (0.0, 0.0)
         self._hovered_ship: Ship | None = None
         self._hovered_port: AxialCoord | None = None
+        # Training mode only -- any OTHER hex (land or sea, not a port)
+        # currently under the cursor, for _draw_terrain_tooltip. Outside
+        # training mode this never gets set (see _update_hover); a
+        # returning player sees no tooltip for plain land/sea, same as
+        # before this existed.
+        self._hovered_terrain_tile: AxialCoord | None = None
 
         # arcade.Text objects are reused and repositioned every frame rather
         # than calling arcade.draw_text() fresh each time, which rebuilds a
         # full text layout from scratch and is too slow to do every frame.
         self._hud_texts = [arcade.Text("", 10, 0, arcade.color.WHITE, 13) for _ in range(1)]
+        # Which player's ship-details modal is open, if any -- see
+        # _draw_ship_details_overlay/_scoreboard_details_button_rect.
+        # _ship_details_scroll is a whole-row offset into that player's
+        # (sorted) ship list, not a pixel offset -- reset to 0 every time
+        # a details panel is (re)opened, see on_mouse_press.
+        self.ship_details_open: PlayerId | None = None
+        self._ship_details_scroll: int = 0
         self._tooltip_texts = [
             arcade.Text("", 0, 0, TOOLTIP_TEXT_COLOR, 12) for _ in range(TOOLTIP_MAX_LINES)
         ]
@@ -628,6 +783,14 @@ class GameView(arcade.View):
         self._port_panel_caption_text = arcade.Text(
             "", 0, 0, arcade.color.WHITE, 12, anchor_x="center"
         )
+        self._production_picker_title_text = arcade.Text("", 0, 0, arcade.color.WHITE, 13)
+        self._production_picker_cost_texts = [
+            arcade.Text("", 0, 0, arcade.color.WHITE, 12, anchor_x="center")
+            for _ in PRODUCTION_PICKER_KINDS
+        ]
+        self._production_picker_skip_text = arcade.Text(
+            "Skip", 0, 0, arcade.color.WHITE, 12, anchor_x="center"
+        )
         self._scoreboard_title_text = arcade.Text("Scoreboard", 0, 0, arcade.color.WHITE, 12, bold=True)
         # Two-column layout: a row-label column ("Ships"/"Lost"/"HP") plus
         # one value column per player -- see _draw_scoreboard. Labels and
@@ -647,6 +810,11 @@ class GameView(arcade.View):
             ]
             for _ in range(3)
         ]
+        self._scoreboard_details_label_text = arcade.Text("Details", 0, 0, arcade.color.LIGHT_GRAY, 12)
+        self._scoreboard_details_button_texts = {
+            owner: arcade.Text("View", 0, 0, arcade.color.WHITE, 11, anchor_x="center", anchor_y="center")
+            for owner in (PLAYER_A, PLAYER_B)
+        }
         self._sub_contact_text = arcade.Text(
             "", 0, 0, SUB_CONTACT_TEXT_COLOR, 16, anchor_x="center"
         )
@@ -656,6 +824,14 @@ class GameView(arcade.View):
         self._surrender_text = arcade.Text(
             "", 0, 0, SURRENDER_TEXT_COLOR, 16, anchor_x="center"
         )
+        # One per possible wrapped line (see TRAINING_MESSAGE_MAX_LINES) --
+        # unlike _sunk_texts/_attack_pause_texts, these are plain single-
+        # color lines (_draw_training_message_overlay has no colored
+        # ship-callsign segments to assemble), so no _draw_text_line here.
+        self._training_message_texts = [
+            arcade.Text("", 0, 0, arcade.color.WHITE, 16, anchor_x="center")
+            for _ in range(TRAINING_MESSAGE_MAX_LINES)
+        ]
         # Reused for up to this many simultaneously-visible toasts (spotted,
         # under-attack, or port captured/retaken); any beyond that just
         # don't get a slot until an older one expires. One inner list of
@@ -698,6 +874,26 @@ class GameView(arcade.View):
         self._help_units_note_text = arcade.Text(
             "", 0, 0, HELP_UNITS_NOTE_COLOR, 12, multiline=True, width=int(HELP_PANEL_WIDTH - 2 * HELP_PANEL_PADDING)
         )
+        self._intro_title_text = arcade.Text(
+            INTRO_TITLE, 0, 0, INTRO_TITLE_COLOR, 20, anchor_x="center", bold=True
+        )
+        self._intro_footer_text = arcade.Text(
+            "Press any key, or click, to begin", 0, 0, INTRO_FOOTER_COLOR, 12, anchor_x="center"
+        )
+        self._intro_body_text = arcade.Text(
+            INTRO_TEXT, 0, 0, INTRO_TEXT_COLOR, 13, multiline=True,
+            width=int(INTRO_PANEL_WIDTH - 2 * INTRO_PANEL_PADDING),
+        )
+        self._ship_details_title_text = arcade.Text(
+            "", 0, 0, SHIP_DETAILS_TITLE_COLOR, 16, anchor_x="center", bold=True
+        )
+        self._ship_details_footer_text = arcade.Text(
+            "", 0, 0, SHIP_DETAILS_FOOTER_COLOR, 12, anchor_x="center"
+        )
+        self._ship_details_row_texts = [
+            arcade.Text("", 0, 0, SHIP_DETAILS_TEXT_COLOR, 13, font_name="monospace")
+            for _ in range(SHIP_DETAILS_VISIBLE_ROWS)
+        ]
 
     def on_show_view(self) -> None:
         self.window.background_color = arcade.color.BLACK
@@ -720,10 +916,10 @@ class GameView(arcade.View):
         every half-turn transition (initial, MOVE_A -> MOVE_B, and
         post-production MOVE_A) funnels through, see `on_show_view`/
         `_end_movement_phase`/`_dismiss_turn_report`. No-op (no chime,
-        no AI turn, no timer) if the game's already over. Production
-        needs no AI decision at all -- every port, either side,
-        automatically builds from the same fixed `ProductionConfig.
-        build_order` (see `tla.production`)."""
+        no AI turn, no timer) if the game's already over. An AI seat's
+        own production choice already happened by this point -- see
+        `_end_movement_phase`'s own `auto_choose_production` call, made
+        right as that seat's movement phase ended, before this runs."""
         gs = self.game_state
         if gs.winner is not None:
             self.turn_timer_remaining = None
@@ -785,15 +981,18 @@ class GameView(arcade.View):
         if (
             self.sunk_message is not None
             or self.pending_attack_hex is not None
+            or self.pending_training_messages
             or self._explosions
             or self.help_open
+            or self.intro_open
+            or self.ship_details_open is not None
         ):
             return
         self._ai_pace_timer += delta_time
         pacing = self.game_state.config.ai.turn_pacing_seconds
         while self._ai_turn_iter is not None and self._ai_pace_timer >= pacing:
             self._ai_pace_timer -= pacing
-            before = {sid: (s.owner, s.kind) for sid, s in self.game_state.ships.items()}
+            before = {sid: (s.owner, s.kind, s.display_number) for sid, s in self.game_state.ships.items()}
             before_ports = self._port_controller_snapshot()
             try:
                 next(self._ai_turn_iter)
@@ -807,7 +1006,11 @@ class GameView(arcade.View):
                 play_sound("attack", self.game_state.config.sound)
             self._toast_new_attacks(entries)
             self._toast_port_captures(before_ports)
-            sunk = [(sid, owner, kind) for sid, (owner, kind) in before.items() if sid not in self.game_state.ships]
+            sunk = [
+                (display_number, owner, kind)
+                for sid, (owner, kind, display_number) in before.items()
+                if sid not in self.game_state.ships
+            ]
             if sunk:
                 self.sunk_message = self._sunk_message_for(sunk)
                 play_sound("sink", self.game_state.config.sound)
@@ -836,8 +1039,8 @@ class GameView(arcade.View):
                 continue
             self._attack_toasted_ship_ids.add(entry.attacker_id)
             self._attack_toasted_ship_ids.add(entry.defender_id)
-            attacker_label = self._label_for(entry.attacker_kind, entry.attacker_id)
-            defender_label = self._label_for(entry.defender_kind, entry.defender_id)
+            attacker_label = self._label_for(entry.attacker_kind, entry.attacker_display_number)
+            defender_label = self._label_for(entry.defender_kind, entry.defender_display_number)
             segments = [
                 (attacker_label, self._ship_color(entry.attacker_owner)),
                 (" attacks ", MESSAGE_TEXT_COLOR),
@@ -932,7 +1135,7 @@ class GameView(arcade.View):
             if entry.defender_id in self._attack_paused_ship_ids:
                 continue
             self._attack_paused_ship_ids.add(entry.defender_id)
-            attacker_label = self._label_for(entry.attacker_kind, entry.attacker_id)
+            attacker_label = self._label_for(entry.attacker_kind, entry.attacker_display_number)
             defender_kind_label = entry.defender_kind.value.replace("_", " ").title()
             segments = [
                 (attacker_label, self._ship_color(entry.attacker_owner)),
@@ -968,11 +1171,58 @@ class GameView(arcade.View):
 
     def _end_movement_phase(self) -> None:
         """End the current player's movement phase -- the shared path for
-        both the human's Enter key and an AI's turn finishing. If this is
-        the *second* mover (MOVE_B) ending, a full turn's worth of battles
-        is now complete, so the after-action report is shown first (see
-        _dismiss_turn_report); the actual phase transition -- which runs
-        production and resets turn_stats -- is deferred until it's
+        the human's Enter key, the turn timer expiring, and an AI's turn
+        finishing. First gives `mover` a chance to fill any of their own
+        eligible (dry-dock-free) ports (see `tla.production.
+        eligible_ports_for_choice`): an AI mover auto-decides immediately
+        via `tla.production.auto_choose_production` (no prompt, no
+        strategy yet -- see that function's own docstring) and proceeds;
+        a human mover instead gets a modal picker, one eligible port at a
+        time (see `_advance_production_prompt`/`_resolve_production_
+        prompt`), with everything below deferred until they've all been
+        addressed (a decision, or an explicit skip). Choosing only ever
+        sets `PortProduction.current_choice` -- the actual points/spawn
+        math still runs on its own normal cadence inside
+        `_continue_end_movement_phase`'s own `turn_manager.
+        end_movement_phase()` call, same as before this existed."""
+        mover = self.game_state.current_player
+        if self.game_state.config.player_kinds.get(mover) == "ai":
+            auto_choose_production(self.game_state, mover)
+            self._continue_end_movement_phase()
+            return
+        self._close_port_panel()
+        self.pending_production_ports = eligible_ports_for_choice(self.game_state, mover)
+        self._advance_production_prompt()
+
+    def _advance_production_prompt(self) -> None:
+        """Called once up front (possibly finding nothing pending at all --
+        the common case, since most ports already have a kind chosen and
+        just sit accumulating points) and again each time
+        `_resolve_production_prompt` drains one port off the front of
+        `pending_production_ports`. Falls through to the real, deferred
+        `_continue_end_movement_phase` the instant none remain."""
+        if self.pending_production_ports:
+            return  # the picker for pending_production_ports[0] is now showing -- see on_draw
+        self._continue_end_movement_phase()
+
+    def _resolve_production_prompt(self, kind: ShipKind | None) -> None:
+        """Handles the currently-showing picker's port -- `kind=None` means
+        the player explicitly skipped it for now (see on_key_press's
+        Escape handling and the picker's own Skip slot); any other value
+        commits that port's dry dock to building it (see
+        `tla.production.choose_production`)."""
+        port = self.pending_production_ports.pop(0)
+        if kind is not None:
+            choose_production(self.game_state, self.game_state.current_player, port, kind)
+        self._advance_production_prompt()
+
+    def _continue_end_movement_phase(self) -> None:
+        """The real phase-ending logic, deferred behind
+        `_end_movement_phase`'s own production-choice gating above. If
+        this is the *second* mover (MOVE_B) ending, a full turn's worth of
+        battles is now complete, so the after-action report is shown first
+        (see _dismiss_turn_report); the actual phase transition -- which
+        runs production and resets turn_stats -- is deferred until it's
         dismissed, so the report still has the turn's real numbers to
         read. Ending the first mover's (MOVE_A) phase has nothing to
         report yet and proceeds immediately, as before."""
@@ -1056,7 +1306,43 @@ class GameView(arcade.View):
         before_hp = self._hp_snapshot()
         self.turn_manager.end_movement_phase()  # runs both players' production -- see tla.production.run_production
         self._toast_completed_repairs(before_hp)
+        self._toast_blocked_production()
         self._maybe_start_ai_turn()
+
+    def _toast_blocked_production(self) -> None:
+        """Fires a one-time "New <kind> ready at <port> -- blocked until
+        it's cleared!" toast the moment a port's fully-funded ship can't
+        actually launch because a friendly ship is sitting on the hex
+        (see `tla.production.PortStatus.build_ready_blocked`) -- both
+        sides, not just the watching human's own, same reasoning as
+        `_toast_completed_repairs`/`_toast_port_captures`: port
+        production is never secret in this game (either player can
+        already spy on any port, friendly or enemy -- see
+        `tla.production.port_status`), so there's nothing to hide here
+        either. `_production_blocked_notified` is rebuilt fresh every
+        call so a port stops being tracked (and a *future* occurrence
+        fires again) the instant it's no longer blocked -- the ship
+        leaves and it actually launches, or the player chooses something
+        else."""
+        gs = self.game_state
+        still_blocked: set[AxialCoord] = set()
+        for player in (PLAYER_A, PLAYER_B):
+            for port in gs.board.controlled_ports_for(player):
+                status = port_status(gs, port)
+                if status is None or not status.build_ready_blocked:
+                    continue
+                still_blocked.add(port)
+                if port in self._production_blocked_notified:
+                    continue
+                tile = gs.board.get_tile(port)
+                port_label = tile.port_name if tile is not None and tile.port_name else "the port"
+                segments = [
+                    ("New ", MESSAGE_TEXT_COLOR),
+                    (SHIP_ABBREVIATIONS[status.building], self._ship_color(player)),
+                    (f" ready at {port_label} -- blocked until it's cleared!", MESSAGE_TEXT_COLOR),
+                ]
+                self._toasts.append(Toast(segments=segments, remaining=TOAST_SECONDS))
+        self._production_blocked_notified = still_blocked
 
     def on_resize(self, width: int, height: int) -> None:
         # Keep the camera's current position -- only the viewport/projection
@@ -1122,6 +1408,13 @@ class GameView(arcade.View):
         self.camera.zoom = max(self.camera.zoom, min(cover_zoom, MAX_ZOOM))
 
     def on_key_press(self, symbol: int, modifiers: int) -> None:
+        if self.intro_open:
+            # Checked before even help_open -- the welcome screen is the
+            # very first thing a training-mode player should see, and any
+            # key dismisses it (no toggle key, no page-switching, unlike
+            # help_open just below).
+            self.intro_open = False
+            return
         if self.help_open:
             # H always wins, even over itself -- so H reliably closes
             # what H opened, same as Escape. Page-switching reuses the
@@ -1134,6 +1427,19 @@ class GameView(arcade.View):
                 self.help_page = (self.help_page + 1) % HELP_PAGE_COUNT
             elif symbol in (arcade.key.LEFT, arcade.key.A):
                 self.help_page = (self.help_page - 1) % HELP_PAGE_COUNT
+            return
+        if self.ship_details_open is not None:
+            # Same "pure reference material" reasoning as help_open just
+            # above -- Up/W and Down/S scroll (reusing the pan keys,
+            # which have nothing to do while this covers the window) and
+            # Escape closes; any other key is ignored rather than closing,
+            # same convention as help_open's own page-switch keys.
+            if symbol == arcade.key.ESCAPE:
+                self.ship_details_open = None
+            elif symbol in (arcade.key.UP, arcade.key.W):
+                self._scroll_ship_details(-1)
+            elif symbol in (arcade.key.DOWN, arcade.key.S):
+                self._scroll_ship_details(1)
             return
         if symbol == arcade.key.H:
             # Deliberately checked before every pending_*/winner/battle
@@ -1180,6 +1486,13 @@ class GameView(arcade.View):
             self.pending_attack_hex = None
             self.pending_attack_message = None
             return
+        if self.pending_training_messages:
+            # Same ordering reasoning as sunk_message/pending_attack_hex
+            # above -- a ship can be newly sighted during the AI's own
+            # turn (see _update_spotted_ships, called from on_update
+            # unconditionally), with _ai_turn_iter still non-None.
+            self.pending_training_messages.pop(0)
+            return
         if self._ai_turn_iter is not None:
             return  # an AI seat's paced turn is playing out -- not the human's input to give
         if self.pending_turn_report:
@@ -1188,6 +1501,15 @@ class GameView(arcade.View):
         if self.pending_sub_contact:
             self.pending_sub_contact = False
             self._resolve_battle_round()
+            return
+        if self.pending_production_ports:
+            # Deliberately narrow, same reasoning as pending_surrender
+            # above -- this is a real decision with consequences (nothing
+            # gets built this turn if skipped), not an inert banner any
+            # key should dismiss. Only Escape explicitly skips; picking a
+            # kind is a picker-slot click (see on_mouse_press) only.
+            if symbol == arcade.key.ESCAPE:
+                self._resolve_production_prompt(None)
             return
         if self.active_battle is not None:
             if symbol == arcade.key.ENTER:
@@ -1263,6 +1585,7 @@ class GameView(arcade.View):
             or self._ai_turn_iter is not None
             or self.pending_turn_report
             or self.pending_sub_contact
+            or self.pending_production_ports
             or self.active_battle is not None
         ):
             return
@@ -1281,6 +1604,12 @@ class GameView(arcade.View):
         self.game_state.winner = PLAYER_B if surrendering == PLAYER_A else PLAYER_A
 
     def on_mouse_press(self, x: int, y: int, button: int, modifiers: int) -> None:
+        if self.intro_open:
+            # Same ordering reasoning as on_key_press's own intro_open
+            # check -- must win over the help_open click-dismiss just
+            # below, and everything else.
+            self.intro_open = False
+            return
         if self.help_open:
             # A click anywhere closes it, same "click dismisses" feel as
             # every other overlay -- nothing underneath should be
@@ -1288,6 +1617,10 @@ class GameView(arcade.View):
             # the very first check, same reasoning as the H-key check at
             # the top of on_key_press.
             self.help_open = False
+            return
+        if self.ship_details_open is not None:
+            # Same "any click closes" convention as help_open just above.
+            self.ship_details_open = None
             return
         # Checked before the scoreboard-drag guard just below -- the flag
         # icon sits inside the scoreboard's own bounds, and must win over
@@ -1303,6 +1636,35 @@ class GameView(arcade.View):
         # starting a panel-drag there too.
         if button == arcade.MOUSE_BUTTON_LEFT and self._point_in_scoreboard_toggle(x, y):
             self._scoreboard_collapsed = not self._scoreboard_collapsed
+            return
+        # The scoreboard's own "Details" row -- only reachable (and only
+        # drawn, see _draw_scoreboard) while expanded. Unlike the flag/
+        # toggle/drag checks just above and below, this one is NOT
+        # unconditional: _turn_timer_paused() covers every blocking
+        # modal with its own click-handling further down (the production
+        # picker in particular -- its slot buttons can visually overlap
+        # this same screen position), and a Details click swallowed here
+        # instead of reaching that modal's own handling left a production
+        # choice with no way to ever actually resolve it (every further
+        # click just toggled this modal open/closed instead of hitting
+        # the picker underneath).
+        if (
+            button == arcade.MOUSE_BUTTON_LEFT
+            and not self._scoreboard_collapsed
+            and not self._turn_timer_paused()
+            and self._point_in_scoreboard_details_button(PLAYER_A, x, y)
+        ):
+            self.ship_details_open = PLAYER_A
+            self._ship_details_scroll = 0
+            return
+        if (
+            button == arcade.MOUSE_BUTTON_LEFT
+            and not self._scoreboard_collapsed
+            and not self._turn_timer_paused()
+            and self._point_in_scoreboard_details_button(PLAYER_B, x, y)
+        ):
+            self.ship_details_open = PLAYER_B
+            self._ship_details_scroll = 0
             return
         # Checked before every other guard below (even game-over) -- a UI
         # panel's own position is orthogonal to whatever else is going
@@ -1345,6 +1707,11 @@ class GameView(arcade.View):
             self.pending_attack_hex = None
             self.pending_attack_message = None
             return
+        if self.pending_training_messages:
+            # See the matching comment in on_key_press for why this must
+            # be checked before the _ai_turn_iter guard.
+            self.pending_training_messages.pop(0)
+            return
         if self._ai_turn_iter is not None:
             return  # an AI seat's paced turn is playing out -- not the human's input to give
         if self.pending_turn_report:
@@ -1353,6 +1720,17 @@ class GameView(arcade.View):
         if self.pending_sub_contact:
             self.pending_sub_contact = False
             self._resolve_battle_round()
+            return
+        if self.pending_production_ports:
+            # Consumed either way (even a miss, or the wrong button) --
+            # unlike most other pending_* overlays, a stray click must
+            # never be mistaken for a decision here (see on_key_press's
+            # own reasoning for why Escape alone, not any key, skips).
+            if button == arcade.MOUSE_BUTTON_LEFT:
+                index = self._production_picker_slot_at(x, y)
+                if index is not None:
+                    kind = PRODUCTION_PICKER_KINDS[index] if index < len(PRODUCTION_PICKER_KINDS) else None
+                    self._resolve_production_prompt(kind)
             return
         if button != arcade.MOUSE_BUTTON_LEFT or self.active_battle is not None:
             return
@@ -1407,7 +1785,11 @@ class GameView(arcade.View):
             return
 
         tile = gs.board.get_tile(hex_coord)
-        if ship is None and tile is not None and tile.is_port and tile.port_display_owner == gs.current_player:
+        # Any port, friendly or enemy -- the panel itself is always
+        # read-only (see _draw_port_panel/tla.production.port_status),
+        # so there's no distinction to make here between "mine" and
+        # "spying on theirs".
+        if ship is None and tile is not None and tile.is_port and tile.port_display_owner is not None:
             if self.selected_port == hex_coord:
                 self._close_port_panel()
             else:
@@ -1631,6 +2013,14 @@ class GameView(arcade.View):
         # a port's name/owner is common knowledge to both players.
         tile = gs.board.get_tile(hex_coord) if ship is None else None
         self._hovered_port = hex_coord if tile is not None and tile.is_port else None
+        # Training mode only -- outside it, only a port is worth a
+        # tooltip (plain land/sea needs no explanation to someone who
+        # already knows the rules).
+        self._hovered_terrain_tile = (
+            hex_coord
+            if tile is not None and not tile.is_port and gs.config.training.enabled
+            else None
+        )
 
     def _is_ship_visible(self, ship: Ship, visible_hexes: set[AxialCoord]) -> bool:
         """Whether an enemy `ship` should currently be shown, given fog of
@@ -1671,27 +2061,36 @@ class GameView(arcade.View):
         return visible_hexes_for(gs, self._display_player())
 
     def _ship_label(self, ship: Ship) -> str:
-        return self._label_for(ship.kind, ship.id)
+        return self._label_for(ship.kind, ship.display_number)
 
-    def _label_for(self, kind: ShipKind, ship_id: int) -> str:
-        """The short "<kind abbreviation><id>" callsign used in every
+    def _label_for(self, kind: ShipKind, display_number: int) -> str:
+        """The short "<kind abbreviation><number>" callsign used in every
         message this UI shows (toasts, sunk overlay, battle banner) --
-        e.g. "BB17" -- user's own shorthand from play-testing sessions.
-        Which side it belongs to is conveyed by color (`_ship_color`), not
-        by spelling out "Player A"/"Player B" in the text itself."""
-        return f"{SHIP_ABBREVIATIONS[kind]}{ship_id}"
+        e.g. "BB1" -- user's own shorthand from play-testing sessions.
+        `display_number` (see `Ship.display_number`) counts separately
+        per (owner, kind) pair -- Player A's battleships are 1, 3, 5...
+        and Player B's are 2, 4, 6..., independently of every other kind
+        -- not the ship's own globally-unique `id`. Which side a ship
+        belongs to is conveyed by color (`_ship_color`), not by spelling
+        out "Player A"/"Player B" in the text itself."""
+        return f"{SHIP_ABBREVIATIONS[kind]}{display_number}"
 
     def _ship_color(self, owner: PlayerId) -> tuple:
         return PLAYER_COLORS[owner]
 
     def _sunk_message_for(self, sunk: list[tuple[int, PlayerId, ShipKind]]) -> list[tuple[str, tuple]]:
         """Same "<ship> sunk!" / "<ship> and <ship> both sunk!" phrasing as
-        `_sunk_message`, but built from bare (id, owner, kind) tuples
-        rather than live Ship objects -- used for a sink discovered during
-        the AI's own turn (see `_advance_ai_turn`), where the ships
-        involved are already gone from `game_state.ships` by the time it's
-        noticed. Returns colored text segments -- see `_draw_text_line`."""
-        labels = [(self._label_for(kind, ship_id), self._ship_color(owner)) for ship_id, owner, kind in sunk]
+        `_sunk_message`, but built from bare (display_number, owner,
+        kind) tuples rather than live Ship objects -- used for a sink
+        discovered during the AI's own turn (see `_advance_ai_turn`),
+        where the ships involved are already gone from `game_state.ships`
+        by the time it's noticed, so their own `display_number` has to be
+        captured ahead of time rather than looked up here. Returns
+        colored text segments -- see `_draw_text_line`."""
+        labels = [
+            (self._label_for(kind, display_number), self._ship_color(owner))
+            for display_number, owner, kind in sunk
+        ]
         if len(labels) == 2:
             return [labels[0], (" and ", MESSAGE_TEXT_COLOR), labels[1], (" both sunk!", MESSAGE_TEXT_COLOR)]
         return [labels[0], (" sunk!", MESSAGE_TEXT_COLOR)]
@@ -1728,12 +2127,18 @@ class GameView(arcade.View):
         self._explosions = [e for e in self._explosions if e.remaining > 0]
 
     def _update_spotted_ships(self) -> None:
-        """Fire a one-time, non-blocking "<ship> spotted!" toast the
-        moment an enemy ship is first seen in the display player's fog of
-        war vision (never for a submerged submarine -- fow.is_hidden keeps
+        """Fire a one-time "<ship> spotted!" notification the moment an
+        enemy ship is first seen in the display player's fog of war
+        vision (never for a submerged submarine -- fow.is_hidden keeps
         those out of `visible` entirely regardless, so a combat reveal is
         the SUB CONTACT flow's job, not this one). No-op if fog of war is
-        disabled -- there's no "first sighting" moment without it."""
+        disabled -- there's no "first sighting" moment without it.
+
+        Normally a plain, non-blocking Toast; in training mode, an
+        expanded modal message instead (see pending_training_messages),
+        queued so several ships spotted in the same tick (e.g. an AI's
+        own move revealing more than one) each get their own turn to be
+        read rather than overwriting one another."""
         gs = self.game_state
         if not gs.config.fow.enabled:
             return
@@ -1746,14 +2151,22 @@ class GameView(arcade.View):
             if is_hidden(display_player, ship, visible):
                 continue
             known.add(ship.id)
-            segments = [(self._ship_label(ship), self._ship_color(ship.owner)), (" spotted!", MESSAGE_TEXT_COLOR)]
-            self._toasts.append(Toast(segments=segments, remaining=TOAST_SECONDS))
+            if gs.config.training.enabled:
+                kind_name = ship.kind.value.replace("_", " ").title()
+                self.pending_training_messages.append(
+                    f"Enemy {kind_name} sighted! Hold the mouse over it (or tap it) to see its "
+                    "hit points and other stats."
+                )
+            else:
+                segments = [(self._ship_label(ship), self._ship_color(ship.owner)), (" spotted!", MESSAGE_TEXT_COLOR)]
+                self._toasts.append(Toast(segments=segments, remaining=TOAST_SECONDS))
 
     def _turn_timer_paused(self) -> bool:
         """Whether `turn_timer_remaining` should hold off counting down
         right now -- true while any blocking modal overlay is up (a
         battle decision, the after-action report, a sub-contact/attack
-        pause, the surrender confirm, help), since none of those are the
+        pause, the surrender confirm, help, the production-choice
+        picker), since none of those are the
         player actually having a free, timed decision to make; counting
         through one would silently eat into their next move's own
         thinking time. Mirrors the same conditions `on_key_press`'s own
@@ -1762,12 +2175,16 @@ class GameView(arcade.View):
         panel, or camera panning/zooming -- those ARE the player's own
         thinking time, not a pause from it."""
         return (
-            self.help_open
+            self.intro_open
+            or self.help_open
+            or self.ship_details_open is not None
             or self.pending_surrender
             or self.sunk_message is not None
             or self.pending_attack_hex is not None
+            or self.pending_training_messages
             or self.pending_turn_report
             or self.pending_sub_contact
+            or self.pending_production_ports
             or self.active_battle is not None
         )
 
@@ -1793,8 +2210,48 @@ class GameView(arcade.View):
         self._close_port_panel()
         self._end_movement_phase()
 
+    def _all_own_movement_exhausted(self) -> bool:
+        """Whether every one of the current player's own ships has spent
+        its entire movement budget for this half-turn -- see
+        `_maybe_auto_end_movement_phase`'s own docstring on why this
+        auto-advances the turn. `False` with no ships at all (shouldn't
+        happen -- elimination would already have ended the game -- but
+        an empty fleet trivially satisfying `all()` would otherwise
+        auto-end a phase that was never really played)."""
+        own = self.game_state.ships_for(self.game_state.current_player)
+        return bool(own) and all(ship.movement_remaining == 0 for ship in own)
+
+    def _maybe_auto_end_movement_phase(self) -> None:
+        """Auto-advances the current player's movement phase, exactly as
+        if they'd pressed Enter, the instant every one of their own
+        ships has used up its whole movement budget -- there's nothing
+        left for them to do this half-turn, so don't make them reach for
+        Enter/End Move anyway. Mirrors `_update_turn_timer`'s own guards
+        (no blocking overlay via `_turn_timer_paused`, not mid-AI-turn),
+        plus not mid-drag -- a drag still being dragged out hasn't
+        committed any movement change yet, so checking mid-drag could
+        fire on stale pre-drag state."""
+        if (
+            self.game_state.winner is not None
+            or self._ai_turn_iter is not None
+            or self._turn_timer_paused()
+            or self.drag_ship is not None
+        ):
+            return
+        if not self._all_own_movement_exhausted():
+            return
+        self._end_movement_phase()
+
     def on_mouse_scroll(self, x: int, y: int, scroll_x: int, scroll_y: int) -> None:
-        if self.help_open:
+        if self.ship_details_open is not None:
+            # Repurposes the wheel to scroll the list instead of zooming
+            # the board, which has nothing to do while this covers the
+            # window -- positive scroll_y is "scroll up" (same sign
+            # convention as the zoom-in branch below), which reveals
+            # earlier rows, hence the negated delta.
+            self._scroll_ship_details(-SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH if scroll_y > 0 else SHIP_DETAILS_ROWS_PER_SCROLL_NOTCH)
+            return
+        if self.help_open or self.intro_open:
             return
         if scroll_y > 0:
             self._zoom_toward_screen_point(x, y, ZOOM_STEP)
@@ -1844,6 +2301,7 @@ class GameView(arcade.View):
         self._update_explosions(delta_time)
         self._update_spotted_ships()
         self._update_turn_timer(delta_time)
+        self._maybe_auto_end_movement_phase()
         if not self._held_pan_keys:
             return
         move_x = sum(dx for key, (dx, _) in _PAN_KEYS.items() if key in self._held_pan_keys)
@@ -1869,7 +2327,6 @@ class GameView(arcade.View):
         for coord in self.drag_path:
             draw_hex_highlight(coord, self.hex_size, PATH_HIGHLIGHT_COLOR)
         self._draw_drag_path_line()
-        draw_contour(self.contour_segments)
         if visible is None:
             ships_to_draw = gs.ships.values()
         else:
@@ -1910,6 +2367,10 @@ class GameView(arcade.View):
             self._draw_game_over_overlay()
             if self.help_open:
                 self._draw_help_overlay()
+            if self.ship_details_open is not None:
+                self._draw_ship_details_overlay()
+            if self.intro_open:
+                self._draw_intro_overlay()
             return
         self._draw_hud()
         if self.selected_port is not None:
@@ -1920,19 +2381,29 @@ class GameView(arcade.View):
             self._draw_surrender_confirm_overlay()
         elif self.pending_attack_hex is not None:
             self._draw_attack_pause_overlay()
+        elif self.pending_training_messages:
+            self._draw_training_message_overlay()
         elif self.pending_turn_report:
             self._draw_turn_report()
         elif self.pending_sub_contact:
             self._draw_sub_contact_overlay()
+        elif self.pending_production_ports:
+            self._draw_production_picker()
         elif self.active_battle is not None:
             self._draw_battle_banner(self.active_battle)
         elif self._hovered_ship is not None:
             self._draw_hover_tooltip(self._hovered_ship)
         elif self._hovered_port is not None:
             self._draw_port_tooltip(self._hovered_port)
+        elif self._hovered_terrain_tile is not None:
+            self._draw_terrain_tooltip(self._hovered_terrain_tile)
         self._draw_toasts()
         if self.help_open:
             self._draw_help_overlay()
+        if self.ship_details_open is not None:
+            self._draw_ship_details_overlay()
+        if self.intro_open:
+            self._draw_intro_overlay()
 
     def _draw_drag_path_line(self) -> None:
         if len(self.drag_path) < 2:
@@ -1995,6 +2466,81 @@ class GameView(arcade.View):
             text_obj.y = self.window.height - 22 - i * 20
             text_obj.draw()
         self._draw_turn_timer()
+
+    def _ship_details_rows(self, player: PlayerId) -> list[str]:
+        """One "KIND# cur/max" line per `player`'s currently-live ship,
+        in ShipKind order then by display_number -- same ordering as the
+        help screen's own units page. `max` is read live off
+        ShipStats.hp (not a hardcoded copy), so it stays correct under a
+        --config override, same reasoning as the help screen's table."""
+        stats = self.game_state.config.ship_stats.stats
+        ships = sorted(
+            self.game_state.ships_for(player),
+            key=lambda s: (list(ShipKind).index(s.kind), s.display_number),
+        )
+        return [
+            f"{SHIP_ABBREVIATIONS[s.kind]}{s.display_number} {s.current_hp}/{stats[s.kind].hp}"
+            for s in ships
+        ]
+
+    def _scroll_ship_details(self, delta_rows: int) -> None:
+        """Moves `_ship_details_scroll` by `delta_rows`, clamped so the
+        last row is never scrolled past -- a no-op if ship_details_open
+        is None (e.g. a stray wheel event)."""
+        if self.ship_details_open is None:
+            return
+        total = len(self.game_state.ships_for(self.ship_details_open))
+        max_scroll = max(0, total - SHIP_DETAILS_VISIBLE_ROWS)
+        self._ship_details_scroll = min(max(self._ship_details_scroll + delta_rows, 0), max_scroll)
+
+    def _draw_ship_details_overlay(self) -> None:
+        """The scrollable per-player ship list (see ship_details_open) --
+        same dim-then-centered-panel chrome as the help/intro overlays.
+        Scrolling is in whole rows (_ship_details_scroll), so every
+        visible row is always drawn complete, never clipped."""
+        player = self.ship_details_open
+        assert player is not None
+        arcade.draw_lbwh_rectangle_filled(0, 0, self.window.width, self.window.height, HELP_FADE_COLOR)
+
+        width = SHIP_DETAILS_PANEL_WIDTH
+        rows = self._ship_details_rows(player)
+        height = (
+            SHIP_DETAILS_PANEL_PADDING * 2
+            + SHIP_DETAILS_TITLE_AREA_HEIGHT
+            + SHIP_DETAILS_ROW_HEIGHT * SHIP_DETAILS_VISIBLE_ROWS
+            + SHIP_DETAILS_FOOTER_AREA_HEIGHT
+        )
+        left = (self.window.width - width) / 2
+        top = (self.window.height + height) / 2
+        bottom = top - height
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, SHIP_DETAILS_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, SHIP_DETAILS_BORDER_COLOR)
+
+        label = "Player A" if player == PLAYER_A else "Player B"
+        self._ship_details_title_text.text = f"{label} Ships"
+        self._ship_details_title_text.color = PLAYER_COLORS[player]
+        self._ship_details_title_text.x = self.window.width / 2
+        self._ship_details_title_text.y = top - SHIP_DETAILS_PANEL_PADDING - 10
+        self._ship_details_title_text.draw()
+
+        visible = rows[self._ship_details_scroll : self._ship_details_scroll + SHIP_DETAILS_VISIBLE_ROWS]
+        row_top = top - SHIP_DETAILS_PANEL_PADDING - SHIP_DETAILS_TITLE_AREA_HEIGHT
+        for i, text_obj in enumerate(self._ship_details_row_texts):
+            text_obj.text = visible[i] if i < len(visible) else ""
+            text_obj.x = left + SHIP_DETAILS_PANEL_PADDING
+            text_obj.y = row_top - i * SHIP_DETAILS_ROW_HEIGHT
+            text_obj.draw()
+
+        shown_to = self._ship_details_scroll + len(visible)
+        self._ship_details_footer_text.text = (
+            f"Showing {self._ship_details_scroll + 1}-{shown_to} of {len(rows)}    "
+            "Wheel: scroll    Esc or click: close"
+            if rows
+            else "No ships remaining    Esc or click: close"
+        )
+        self._ship_details_footer_text.x = self.window.width / 2
+        self._ship_details_footer_text.y = bottom + SHIP_DETAILS_PANEL_PADDING - 6
+        self._ship_details_footer_text.draw()
 
     def _initial_turn_timer_pos(self) -> tuple[float, float]:
         """(left, bottom) the stopwatch starts at, the very first time
@@ -2118,10 +2664,9 @@ class GameView(arcade.View):
 
     def _port_panel_geometry(self) -> tuple[float, float, float, float]:
         """(left, bottom, width, height) of the port panel in screen space.
-        Always sized for exactly one glyph -- a port's build-in-progress is
-        a single, automatic, non-interactive value (see tla.production),
-        never a queue of choices -- with width floored at
-        PORT_PANEL_MIN_WIDTH so the title text isn't cramped."""
+        Always sized for exactly one glyph -- a port's dry-dock contents
+        are shown read-only here, never a choice to make -- with width
+        floored at PORT_PANEL_MIN_WIDTH so the title text isn't cramped."""
         content_width = PORT_PANEL_MARGIN * 2 + PORT_PANEL_ICON_BOX
         width = max(content_width, PORT_PANEL_MIN_WIDTH)
         height = PORT_PANEL_MARGIN + PORT_PANEL_HEADER_HEIGHT + PORT_PANEL_ICON_ROW_HEIGHT
@@ -2138,48 +2683,128 @@ class GameView(arcade.View):
         left, bottom, width, height = self._port_panel_geometry()
         return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
 
-    def _selected_port_progress(self) -> tuple[ShipKind, int, int] | None:
-        """(kind currently being built, points banked toward it, its cost)
-        for `self.selected_port`, or None if no port is selected or
-        `ProductionConfig.build_order` is empty."""
+    def _selected_port_status(self) -> PortStatus | None:
+        """`self.selected_port`'s current dry-dock contents -- works for
+        any port, friendly or enemy (see `tla.production.port_status`'s
+        own docstring on why that's not a visibility violation). `None`
+        if no port is selected."""
         if self.selected_port is None:
             return None
-        gs = self.game_state
-        build_order = gs.config.production.build_order
-        if not build_order:
-            return None
-        progress = gs.players[gs.current_player].port_production.get(self.selected_port)
-        index = progress.next_index if progress else 0
-        points = progress.points if progress else 0
-        kind = build_order[index % len(build_order)]
-        return kind, points, gs.config.ship_stats.stats[kind].cost
+        return port_status(self.game_state, self.selected_port)
 
     def _draw_port_panel(self) -> None:
         gs = self.game_state
-        player = gs.current_player
+        status = self._selected_port_status()
+        if status is None or status.controller is None:
+            return
+        is_own = status.controller == gs.current_player
+        accent_color = PLAYER_COLORS[status.controller]
 
         left, bottom, width, height = self._port_panel_geometry()
         top = bottom + height
         arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, PORT_PANEL_BG_COLOR)
-        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, PLAYER_COLORS[player])
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, accent_color)
 
-        self._port_panel_title_text.text = "Port Production"
+        self._port_panel_title_text.text = "Port Production" if is_own else "Enemy Port (spy)"
         self._port_panel_title_text.x = left + PORT_PANEL_MARGIN
         self._port_panel_title_text.y = top - 20
         self._port_panel_title_text.draw()
 
-        progress = self._selected_port_progress()
-        if progress is None:
-            return
-        kind, points, cost = progress
         half = PORT_PANEL_ICON_BOX / 2
         cx, cy = self._port_panel_slot_center()
         arcade.draw_lbwh_rectangle_outline(cx - half, cy - half, PORT_PANEL_ICON_BOX, PORT_PANEL_ICON_BOX, (100, 100, 100), 1)
-        draw_ship_glyph((cx, cy + 9), PORT_PANEL_ICON_HEX_SIZE, kind, PLAYER_COLORS[player])
-        self._port_panel_caption_text.text = f"{kind.value.replace('_', ' ').title()}  {points}/{cost}"
+
+        if status.building is not None:
+            draw_ship_glyph((cx, cy + 9), PORT_PANEL_ICON_HEX_SIZE, status.building, accent_color)
+            caption = f"{status.building.value.replace('_', ' ').title()}  {status.points}/{status.building_cost}"
+        elif status.repairing_kind is not None:
+            draw_ship_glyph((cx, cy + 9), PORT_PANEL_ICON_HEX_SIZE, status.repairing_kind, accent_color)
+            caption = f"Repairing  {status.repairing_hp}/{status.repairing_max_hp} HP"
+        else:
+            caption = "Idle"
+        self._port_panel_caption_text.text = caption
         self._port_panel_caption_text.x = cx
         self._port_panel_caption_text.y = cy - half + 5
         self._port_panel_caption_text.draw()
+
+    def _production_picker_geometry(self) -> tuple[float, float, float, float]:
+        """(left, bottom, width, height) of the end-of-movement production
+        picker -- one slot per `PRODUCTION_PICKER_KINDS` entry plus a
+        trailing Skip slot, in a row across the bottom of the screen."""
+        n_slots = len(PRODUCTION_PICKER_KINDS) + 1
+        width = PRODUCTION_PICKER_MARGIN * 2 + PRODUCTION_PICKER_SLOT_BOX * n_slots
+        height = PRODUCTION_PICKER_MARGIN + PRODUCTION_PICKER_HEADER_HEIGHT + PRODUCTION_PICKER_ROW_HEIGHT
+        left = (self.window.width - width) / 2
+        return left, PRODUCTION_PICKER_MARGIN, width, height
+
+    def _production_picker_slot_centers(self) -> list[tuple[float, float]]:
+        left, bottom, _width, _height = self._production_picker_geometry()
+        n_slots = len(PRODUCTION_PICKER_KINDS) + 1
+        icon_cy = bottom + PRODUCTION_PICKER_ROW_HEIGHT / 2
+        return [
+            (left + PRODUCTION_PICKER_MARGIN + PRODUCTION_PICKER_SLOT_BOX * (i + 0.5), icon_cy)
+            for i in range(n_slots)
+        ]
+
+    def _production_picker_slot_at(self, screen_x: float, screen_y: float) -> int | None:
+        """Index into `PRODUCTION_PICKER_KINDS` for the slot at this
+        screen point, `len(PRODUCTION_PICKER_KINDS)` for the trailing
+        Skip slot, or `None` if the point misses every slot."""
+        half = PRODUCTION_PICKER_SLOT_BOX / 2
+        for i, (cx, cy) in enumerate(self._production_picker_slot_centers()):
+            if abs(screen_x - cx) <= half and abs(screen_y - cy) <= half:
+                return i
+        return None
+
+    def _point_in_production_picker(self, screen_x: float, screen_y: float) -> bool:
+        left, bottom, width, height = self._production_picker_geometry()
+        return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
+
+    def _draw_production_picker(self) -> None:
+        """The modal "choose what to build" overlay -- see
+        `_end_movement_phase`/`_advance_production_prompt`/
+        `_resolve_production_prompt`. Shows for
+        `self.pending_production_ports[0]`, one port at a time."""
+        gs = self.game_state
+        player = gs.current_player
+        port = self.pending_production_ports[0]
+
+        left, bottom, width, height = self._production_picker_geometry()
+        top = bottom + height
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, PRODUCTION_PICKER_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, PLAYER_COLORS[player])
+
+        tile = gs.board.get_tile(port)
+        port_label = (tile.port_name if tile is not None and tile.port_name else "Port")
+        remaining = len(self.pending_production_ports) - 1
+        suffix = f"   ({remaining} more port{'s' if remaining != 1 else ''} waiting)" if remaining else ""
+        self._production_picker_title_text.text = f"Choose production at {port_label}{suffix}"
+        self._production_picker_title_text.x = left + PRODUCTION_PICKER_MARGIN
+        self._production_picker_title_text.y = top - 20
+        self._production_picker_title_text.draw()
+
+        half = PRODUCTION_PICKER_SLOT_BOX / 2
+        stats = gs.config.ship_stats.stats
+        mouse_x, mouse_y = self._mouse_screen_pos
+        slot_centers = self._production_picker_slot_centers()
+        for i, (cx, cy) in enumerate(slot_centers):
+            hovered = abs(mouse_x - cx) <= half and abs(mouse_y - cy) <= half
+            box_color = (160, 160, 160) if hovered else (100, 100, 100)
+            arcade.draw_lbwh_rectangle_outline(
+                cx - half, cy - half, PRODUCTION_PICKER_SLOT_BOX, PRODUCTION_PICKER_SLOT_BOX, box_color, 1
+            )
+            if i < len(PRODUCTION_PICKER_KINDS):
+                kind = PRODUCTION_PICKER_KINDS[i]
+                draw_ship_glyph((cx, cy + 10), PRODUCTION_PICKER_ICON_HEX_SIZE, kind, PLAYER_COLORS[player])
+                cost_text = self._production_picker_cost_texts[i]
+                cost_text.text = str(stats[kind].cost)
+                cost_text.x = cx
+                cost_text.y = cy - half + 6
+                cost_text.draw()
+            else:
+                self._production_picker_skip_text.x = cx
+                self._production_picker_skip_text.y = cy
+                self._production_picker_skip_text.draw()
 
     def _scoreboard_geometry(self) -> tuple[float, float, float, float]:
         """(left, bottom, width, height) of the scoreboard panel in
@@ -2246,6 +2871,28 @@ class GameView(arcade.View):
         left, bottom, width, height = self._scoreboard_toggle_rect()
         return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
 
+    def _scoreboard_details_button_rect(self, player: PlayerId) -> tuple[float, float, float, float]:
+        """(left, bottom, width, height) of `player`'s own "View" button
+        in the scoreboard's bottom "Details" row -- see
+        `_draw_scoreboard`/`on_mouse_press`. Only meaningful (and only
+        drawn) while the panel is expanded, same as the stat rows above
+        it."""
+        left, bottom, width, height = self._scoreboard_geometry()
+        top = bottom + height
+        header_row_top = top - SCOREBOARD_HEADER_HEIGHT
+        row = 3  # right after the 3 stat rows (Ships/Lost/HP) -- see _draw_scoreboard's own stats list
+        row_top = header_row_top - SCOREBOARD_LINE_HEIGHT * (row + 1)
+        row_bottom = row_top - SCOREBOARD_LINE_HEIGHT
+        value_col_width = (width - SCOREBOARD_LABEL_COL_WIDTH) / 2
+        col_center = left + SCOREBOARD_LABEL_COL_WIDTH + value_col_width * (0.5 if player == PLAYER_A else 1.5)
+        button_left = col_center - SCOREBOARD_DETAILS_BUTTON_WIDTH / 2
+        button_bottom = row_bottom + (SCOREBOARD_LINE_HEIGHT - SCOREBOARD_DETAILS_BUTTON_HEIGHT) / 2
+        return button_left, button_bottom, SCOREBOARD_DETAILS_BUTTON_WIDTH, SCOREBOARD_DETAILS_BUTTON_HEIGHT
+
+    def _point_in_scoreboard_details_button(self, player: PlayerId, screen_x: float, screen_y: float) -> bool:
+        left, bottom, width, height = self._scoreboard_details_button_rect(player)
+        return left <= screen_x <= left + width and bottom <= screen_y <= bottom + height
+
     def _draw_scoreboard(self) -> None:
         """Ship count / lost / total HP, both players, full ground truth
         -- see SCOREBOARD_BG_COLOR's own comment for why neither of
@@ -2302,6 +2949,21 @@ class GameView(arcade.View):
                 value_text.x = cx
                 value_text.y = row_y
                 value_text.draw()
+
+        details_row_y = header_row_top - SCOREBOARD_LINE_HEIGHT * (len(stats) + 2) + 5
+        self._scoreboard_details_label_text.x = left + SCOREBOARD_PADDING
+        self._scoreboard_details_label_text.y = details_row_y
+        self._scoreboard_details_label_text.draw()
+        mouse_x, mouse_y = self._mouse_screen_pos
+        for owner in (PLAYER_A, PLAYER_B):
+            btn_left, btn_bottom, btn_width, btn_height = self._scoreboard_details_button_rect(owner)
+            hovered = btn_left <= mouse_x <= btn_left + btn_width and btn_bottom <= mouse_y <= btn_bottom + btn_height
+            bg = SCOREBOARD_DETAILS_BUTTON_HOVER_BG_COLOR if hovered else SCOREBOARD_DETAILS_BUTTON_BG_COLOR
+            arcade.draw_lbwh_rectangle_filled(btn_left, btn_bottom, btn_width, btn_height, bg)
+            text_obj = self._scoreboard_details_button_texts[owner]
+            text_obj.x = btn_left + btn_width / 2
+            text_obj.y = btn_bottom + btn_height / 2
+            text_obj.draw()
 
     def _draw_scoreboard_flag(self) -> None:
         """A small white-flag icon, clickable (see `_point_in_scoreboard_
@@ -2477,6 +3139,31 @@ class GameView(arcade.View):
             segments, self._attack_pause_texts, self.window.width / 2, top - height / 2 - 6, center=True
         )
 
+    def _draw_training_message_overlay(self) -> None:
+        """The front of `pending_training_messages`, wrapped (see
+        `_wrap_tooltip_text`) across up to TRAINING_MESSAGE_MAX_LINES - 1
+        lines, plus a trailing "(press any key)" footer line -- same
+        gold "toast" palette as the plain, non-blocking Toast this
+        replaces in training mode."""
+        lines = self._wrap_tooltip_text(
+            self.pending_training_messages[0], TRAINING_MESSAGE_BOX_WIDTH - 2 * TRAINING_MESSAGE_PADDING
+        )
+        lines.append("(press any key to continue)")
+        width = TRAINING_MESSAGE_BOX_WIDTH
+        height = TRAINING_MESSAGE_PADDING * 2 + TRAINING_MESSAGE_LINE_HEIGHT * len(lines)
+        left = (self.window.width - width) / 2
+        top = self.window.height - 40
+
+        arcade.draw_lbwh_rectangle_filled(left, top - height, width, height, TOAST_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, TOAST_BORDER_COLOR)
+
+        for i, line in enumerate(lines):
+            text_obj = self._training_message_texts[i]
+            text_obj.text = line
+            text_obj.x = self.window.width / 2
+            text_obj.y = top - TRAINING_MESSAGE_PADDING - (i + 1) * TRAINING_MESSAGE_LINE_HEIGHT + 6
+            text_obj.draw()
+
     def _draw_surrender_confirm_overlay(self) -> None:
         mover_label = "Player A" if self.game_state.current_player == PLAYER_A else "Player B"
         display_text = f"{mover_label}, surrender?   [Y] Yes   (anything else cancels)"
@@ -2492,6 +3179,30 @@ class GameView(arcade.View):
         self._surrender_text.x = self.window.width / 2
         self._surrender_text.y = top - height / 2 - 6
         self._surrender_text.draw()
+
+    def _draw_intro_overlay(self) -> None:
+        """Training mode's welcome screen (see `intro_open`) -- same
+        full-window dim-then-centered-panel look as `_draw_help_overlay`,
+        just one page of wrapped welcome text and no page-switching."""
+        arcade.draw_lbwh_rectangle_filled(0, 0, self.window.width, self.window.height, HELP_FADE_COLOR)
+
+        width, height = INTRO_PANEL_WIDTH, INTRO_PANEL_HEIGHT
+        left = (self.window.width - width) / 2
+        top = (self.window.height + height) / 2
+        bottom = top - height
+        arcade.draw_lbwh_rectangle_filled(left, bottom, width, height, INTRO_PANEL_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, INTRO_PANEL_BORDER_COLOR)
+
+        self._intro_title_text.x = self.window.width / 2
+        self._intro_title_text.y = top - INTRO_PANEL_PADDING - 10
+        self._intro_title_text.draw()
+        self._intro_footer_text.x = self.window.width / 2
+        self._intro_footer_text.y = bottom + INTRO_PANEL_PADDING - 6
+        self._intro_footer_text.draw()
+
+        self._intro_body_text.x = left + INTRO_PANEL_PADDING
+        self._intro_body_text.y = top - INTRO_PANEL_PADDING - 40
+        self._intro_body_text.draw()
 
     def _draw_help_overlay(self) -> None:
         """The help overlay (see on_key_press's `help_open` handling) --
@@ -2666,12 +3377,141 @@ class GameView(arcade.View):
         self._turn_report_footer_text.y = bottom + TURN_REPORT_FOOTER_HEIGHT / 2 - 4
         self._turn_report_footer_text.draw()
 
+    def _training_ship_explanation(self, ship: Ship) -> str:
+        """Training mode only -- a plain-language explanation appended
+        under the normal ship tooltip, pulled from this ship's own live
+        stats (not hardcoded numbers) so it stays accurate even under a
+        custom ship_stats config."""
+        all_stats = self.game_state.config.ship_stats.stats
+        stats = all_stats[ship.kind]
+        if ship.kind == ShipKind.SUBMARINE:
+            bb_damage = all_stats[ShipKind.BATTLESHIP].damage
+            punch = "same as a battleship" if stats.damage == bb_damage else f"{stats.damage} attack"
+            return (
+                f"Must surface or submerge at the start of its move, before it spends any "
+                f"movement -- moves {stats.movement} hexes surfaced, only {stats.movement_submerged} "
+                "submerged, but hidden from the enemy while submerged until it attacks or is "
+                f"attacked. A heavy hitter either way ({punch}), and especially dangerous submerged "
+                "against a battleship or carrier -- their own ASW is too weak to fight back at full "
+                "strength."
+            )
+        if ship.kind == ShipKind.BATTLESHIP:
+            return (
+                f"Heavy hitter: {stats.damage} attack and {stats.hp} HP, but slow "
+                f"(moves {stats.movement}) and costs {stats.cost} production. Only ASW "
+                f"{stats.asw}, so it's an easy target for a submerged submarine."
+            )
+        if ship.kind == ShipKind.CARRIER:
+            text = (
+                f"Boosts nearby friendly ships' attack in battle. {stats.hp} HP, moves "
+                f"{stats.movement}. Only ASW {stats.asw}, so it's vulnerable to a submerged "
+                "submarine -- best kept behind other ships that do the actual fighting."
+            )
+            fow = self.game_state.config.fow
+            if fow.enabled:
+                text += (
+                    " Spots enemy ships (other than a submerged submarine) from "
+                    f"{fow.port_and_carrier_visibility_radius} hexes away, same as a friendly port."
+                )
+            return text
+        if ship.kind == ShipKind.CRUISER:
+            return (
+                f"A balanced all-rounder -- {stats.damage} attack, {stats.hp} HP, moves "
+                f"{stats.movement}. ASW {stats.asw} makes it moderately effective against "
+                "submerged submarines."
+            )
+        if ship.kind == ShipKind.DESTROYER:
+            sub_hp = all_stats[ShipKind.SUBMARINE].hp
+            sub_punch = (
+                f"can sink a submerged submarine in a single hit (ASW {stats.asw})"
+                if stats.asw >= sub_hp
+                else f"is very effective against submarines (ASW {stats.asw})"
+            )
+            return (
+                f"Not as fast or as heavy a hitter as a battleship or cruiser, but costs less "
+                f"({stats.cost} production) and {sub_punch}."
+            )
+        if ship.kind == ShipKind.PATROL_BOAT:
+            return (
+                f"Cheap (cost {stats.cost}) and fast (moves {stats.movement}), but very fragile "
+                f"({stats.hp} HP). Good for scouting out the enemy fleet or a quick raid on an "
+                "undefended port -- though a submerged submarine stays hidden even from a scout "
+                "until something fights it."
+            )
+        return ""
+
+    def _training_port_explanation(self, tile: Tile) -> str:
+        """Training mode only -- a hovered port's plain-language
+        explanation, tailored to who currently controls it relative to
+        the viewer (`_display_player`) and whether it's changed hands at
+        all (`Tile.port_owner`, fixed at map generation, vs. the current
+        `port_display_owner`)."""
+        viewer = self._display_player()
+        mine = tile.port_display_owner == viewer
+        captured = tile.port_display_owner != tile.port_owner
+        build_repair = (
+            "Ports let you repair a damaged ship or build a new one -- see the port panel "
+            "for what this one is building."
+        )
+        if mine:
+            origin = "You captured this port from the enemy." if captured else "This is one of your original ports."
+            return (
+                f"{origin} {build_repair} If it's captured, you won't be able to build or repair "
+                "ships here anymore -- and if the enemy ends up holding every port on the map for "
+                "a full turn, you lose the game."
+            )
+        origin = "The enemy captured this port from you." if captured else "This is one of the enemy's ports."
+        return (
+            f"{origin} Capture it to build and repair ships here yourself, and deny the enemy the "
+            "same. Hold every port on the map for a full turn and you win the game instantly."
+        )
+
+    def _training_terrain_explanation(self, tile: Tile, coord: AxialCoord) -> str:
+        """Training mode only -- same idea as `_training_ship_
+        explanation`, for a hovered land/sea/port hex."""
+        if tile.is_port:
+            return self._training_port_explanation(tile)
+        if tile.terrain == TerrainType.LAND:
+            return "Land -- ships can't move onto or stop here."
+        visible_hexes = self._visible_hexes()
+        if visible_hexes is None or coord in visible_hexes:
+            return (
+                "Open sea -- ships can move, fight, and (submarines) submerge here. This hex is "
+                "within sight of a friendly port or carrier, so you'd spot any enemy ship here "
+                "(unless it's a submerged submarine)."
+            )
+        return (
+            "Open sea -- ships can move, fight, and (submarines) submerge here. This hex is out "
+            "of sight of any friendly port or carrier, so an enemy ship could be sitting here "
+            "without you knowing."
+        )
+
+    def _wrap_tooltip_text(self, text: str, max_width: float) -> list[str]:
+        """Splits `text` into lines that each fit within `max_width` --
+        no cheap way to measure `arcade.Text` width before it's actually
+        laid out, so this uses the same per-character estimate as
+        `_draw_sunk_overlay` and friends (TOOLTIP_CHAR_WIDTH_ESTIMATE)."""
+        max_chars = max(1, int(max_width / TOOLTIP_CHAR_WIDTH_ESTIMATE))
+        words = text.split(" ")
+        lines: list[str] = []
+        current = ""
+        for word in words:
+            trial = f"{current} {word}" if current else word
+            if current and len(trial) > max_chars:
+                lines.append(current)
+                current = word
+            else:
+                current = trial
+        if current:
+            lines.append(current)
+        return lines
+
     def _draw_hover_tooltip(self, ship: Ship) -> None:
         stats = self.game_state.config.ship_stats.stats[ship.kind]
         max_movement = ship.max_movement(stats)
 
         lines = [
-            ship.kind.value.replace("_", " ").title(),
+            f"{ship.kind.value.replace('_', ' ').title()} - {self._ship_label(ship)}",
             f"Movement: {ship.movement_remaining}/{max_movement}",
             f"HP: {ship.current_hp}/{stats.hp}",
             f"Damage: {stats.damage}",
@@ -2681,30 +3521,69 @@ class GameView(arcade.View):
         else:
             lines.append(f"ASW: {stats.asw}")
 
-        self._draw_tooltip(lines, PLAYER_COLORS[ship.owner])
+        training = self.game_state.config.training.enabled
+        if training:
+            width = TRAINING_TOOLTIP_WIDTH
+            lines.append("")
+            lines.extend(self._wrap_tooltip_text(self._training_ship_explanation(ship), width - 2 * TOOLTIP_PADDING))
+        else:
+            width = TOOLTIP_WIDTH
+        self._draw_tooltip(lines, PLAYER_COLORS[ship.owner], width)
 
     def _draw_port_tooltip(self, coord: AxialCoord) -> None:
         tile = self.game_state.board.get_tile(coord)
         lines = [tile.port_name or "Port"]
-        self._draw_tooltip(lines, PLAYER_COLORS[tile.port_display_owner])
+        training = self.game_state.config.training.enabled
+        if training:
+            width = TRAINING_TOOLTIP_WIDTH
+            lines.append("")
+            lines.extend(
+                self._wrap_tooltip_text(self._training_terrain_explanation(tile, coord), width - 2 * TOOLTIP_PADDING)
+            )
+        else:
+            width = TOOLTIP_WIDTH
+        self._draw_tooltip(lines, PLAYER_COLORS[tile.port_display_owner], width)
 
-    def _draw_tooltip(self, lines: list[str], bar_color) -> None:
-        """Shared box/edge-flip drawing behind both `_draw_hover_tooltip`
-        (a hovered ship) and `_draw_port_tooltip` (a hovered port) -- same
+    def _draw_terrain_tooltip(self, coord: AxialCoord) -> None:
+        """Training mode only -- the land/sea counterpart to
+        `_draw_port_tooltip`, for `_hovered_terrain_tile`. Neutral gray
+        bar (nobody's hex), unlike a ship's or port's owner color."""
+        tile = self.game_state.board.get_tile(coord)
+        lines = ["Land" if tile.terrain == TerrainType.LAND else "Sea", ""]
+        lines.extend(
+            self._wrap_tooltip_text(
+                self._training_terrain_explanation(tile, coord), TRAINING_TOOLTIP_WIDTH - 2 * TOOLTIP_PADDING
+            )
+        )
+        self._draw_tooltip(lines, TERRAIN_TOOLTIP_BAR_COLOR, TRAINING_TOOLTIP_WIDTH)
+
+    def _draw_tooltip(self, lines: list[str], bar_color, width: float = TOOLTIP_WIDTH) -> None:
+        """Shared box/edge-flip drawing behind `_draw_hover_tooltip` (a
+        hovered ship), `_draw_port_tooltip` (a hovered port), and
+        `_draw_terrain_tooltip` (training mode's land/sea) -- same
         mouse-anchored, screen-edge-aware tooltip box, just different
-        content and owner-colored bar."""
+        content, owner-colored bar, and (training mode) width."""
         height = TOOLTIP_PADDING * 2 + TOOLTIP_LINE_HEIGHT * len(lines)
         mouse_x, mouse_y = self._mouse_screen_pos
 
         left = mouse_x + TOOLTIP_OFFSET
-        if left + TOOLTIP_WIDTH > self.window.width:
-            left = mouse_x - TOOLTIP_OFFSET - TOOLTIP_WIDTH
+        if left + width > self.window.width:
+            left = mouse_x - TOOLTIP_OFFSET - width
         top = mouse_y + TOOLTIP_OFFSET + height
         if top > self.window.height:
             top = mouse_y - TOOLTIP_OFFSET
 
-        arcade.draw_lbwh_rectangle_filled(left, top - height, TOOLTIP_WIDTH, height, TOOLTIP_BG_COLOR)
-        arcade.draw_lbwh_rectangle_filled(left, top - 4, TOOLTIP_WIDTH, 4, bar_color)
+        arcade.draw_lbwh_rectangle_filled(left, top - height, width, height, TOOLTIP_BG_COLOR)
+        arcade.draw_lbwh_rectangle_filled(left, top - 4, width, 4, bar_color)
+
+        # Grow the pool rather than trust any hardcoded max line count --
+        # training mode's wrapped explanation lines vary with ship stats
+        # and wording, so a fixed-size pool (TOOLTIP_MAX_LINES) can't
+        # safely bound them (this is what crashed before: a submarine's
+        # explanation wrapped to one more line than the pool had room
+        # for).
+        while len(self._tooltip_texts) < len(lines):
+            self._tooltip_texts.append(arcade.Text("", 0, 0, TOOLTIP_TEXT_COLOR, 12))
 
         for i, line in enumerate(lines):
             text_obj = self._tooltip_texts[i]

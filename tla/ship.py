@@ -55,6 +55,16 @@ class Ship:
     surfaced: bool = True
     movement_remaining: int = 0
     toggled_this_turn: bool = False
+    # The per-(owner, kind) callsign number shown in the UI (e.g. "BB1") --
+    # distinct from `id` (globally unique across every kind, used as the
+    # `GameState.ships` dict key) because two different kinds numbering
+    # from 1 would otherwise collide there. Same odd-for-A/even-for-B
+    # parity as `id`, but counted separately per ship kind -- see
+    # `tla.game_state.next_display_number_after`/`GameState.
+    # next_display_number`. Defaults to 0 for a bare test-constructed
+    # Ship that never goes through `tla.fleet_setup`/`tla.production`'s
+    # real assignment -- never shown to a player in practice.
+    display_number: int = 0
 
     def max_movement(self, stats: ShipStats) -> int:
         """`stats` must be this ship's own ShipStats. Submerged submarines

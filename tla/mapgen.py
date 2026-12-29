@@ -10,12 +10,11 @@ deterministic and easy to unit test.
 
 from __future__ import annotations
 
-import math
 import random
 
 from tla.board import Board
 from tla.config import MapConfig, PortConfig
-from tla.elevation import ElevationGrid, Point, Segment, build_elevation_grid
+from tla.elevation import build_elevation_grid
 from tla.hexgrid import (
     AxialCoord,
     axial_to_offset,
@@ -158,7 +157,6 @@ def _generate_map_once(map_config: MapConfig, port_config: PortConfig, seed: int
         width=map_config.width,
         height=map_config.height,
         hex_pixel_size=hex_size,
-        elevation=elevation,
     )
     for coord in coords:
         values = hex_samples.get(coord)
@@ -178,179 +176,6 @@ def _generate_map_once(map_config: MapConfig, port_config: PortConfig, seed: int
 def _classify(values: list[float], land_area_threshold: float) -> TerrainType:
     land_fraction = sum(1 for v in values if v > 0) / len(values)
     return TerrainType.LAND if land_fraction > land_area_threshold else TerrainType.SEA
-
-
-def filter_islet_contours(segments: list[Segment], board: Board) -> list[Segment]:
-    """Drop closed coastline loops that don't correspond to any actual LAND
-    hex -- pure visual clutter, not real geography.
-
-    The elevation raster (see tla.elevation) is sampled far finer than a
-    hex, and a hex only classifies as LAND once more than
-    `MapConfig.land_area_threshold` of its own samples are above sea
-    level (see `_classify`). An isolated noise bump can cross sea level
-    locally -- drawing a tiny closed contour ring in open water -- without
-    ever pushing any hex there over that threshold. Real coastline is
-    unaffected: an open path (one that reaches the raster's outer
-    boundary, meaning the landmass continues past the generated bounds)
-    is always kept, and a genuine island's loop reliably touches at least
-    one LAND hex somewhere along its length even if a threshold-adjacent
-    edge hex or two along the same loop doesn't.
-    """
-    if not segments:
-        return segments
-    hex_size = board.hex_pixel_size
-
-    adjacency: dict[Point, list[int]] = {}
-    for i, (p1, p2) in enumerate(segments):
-        adjacency.setdefault(p1, []).append(i)
-        adjacency.setdefault(p2, []).append(i)
-
-    visited: set[int] = set()
-    kept: list[Segment] = []
-
-    for start in range(len(segments)):
-        if start in visited:
-            continue
-        component: set[int] = set()
-        stack = [start]
-        while stack:
-            idx = stack.pop()
-            if idx in component:
-                continue
-            component.add(idx)
-            for point in segments[idx]:
-                component_neighbors = adjacency[point]
-                stack.extend(other for other in component_neighbors if other not in component)
-        visited |= component
-
-        points = [p for idx in component for p in segments[idx]]
-        is_closed_loop = all(len(adjacency[p]) == 2 for p in points)
-        touches_land = any(
-            (tile := board.tiles.get(pixel_to_axial(x, y, hex_size))) is not None
-            and tile.terrain == TerrainType.LAND
-            for x, y in points
-        )
-        if not is_closed_loop or touches_land:
-            kept.extend(segments[idx] for idx in component)
-
-    return kept
-
-
-def _pixel_distance(p1: Point, p2: Point) -> float:
-    return math.hypot(p1[0] - p2[0], p1[1] - p2[1])
-
-
-def prune_coastline_excursions(
-    segments: list[Segment],
-    board: Board,
-    snap_radius: float | None = None,
-    min_excursion_points: int = 6,
-) -> list[Segment]:
-    """Straighten a small out-and-back excursion in an otherwise-real
-    coastline -- a stretch where the raw marching-squares trace (see
-    `filter_islet_contours`'s own docstring on why the raster is far
-    finer than a hex) wanders out over open sea and doubles back close
-    to where it left, rather than tracing a genuine peninsula. Distinct
-    from `filter_islet_contours`: that drops a fully isolated closed
-    ring touching no land at all, but a case like this (found via user
-    report, a real seed: hex (9,-4), open sea, several hexes from the
-    nearest LAND hex) is part of one long path that *does* legitimately
-    touch real land elsewhere along its length, so that filter correctly
-    leaves the whole thing alone -- the loop is still visual noise, just
-    not the kind that filter catches.
-
-    For each connected component, walks its points in path order (from
-    one endpoint to the other for an open coastline reaching the raster
-    boundary, or from an arbitrary point around and back for a closed
-    island loop) and finds the single largest excursion: two points at
-    least `min_excursion_points` apart along that walk that land within
-    `snap_radius` of each other in pixel space, with no LAND hex touched
-    by anything strictly between them (a real peninsula's tip touches
-    land as it narrows; a noise wiggle over open sea doesn't -- this is
-    what keeps a genuine thin peninsula from being cut off). When found,
-    the points between them are dropped and the path reconnects directly
-    from the first to the second -- only the largest one per component,
-    on the assumption this is elevation noise (rare) rather than a
-    systemic map feature; a second pass over the result would find
-    nothing left worth pruning anyway.
-
-    `snap_radius` defaults to `0.6 * board.hex_pixel_size` -- smaller
-    than a hex, so this only catches the path closing back on almost the
-    same spot, never two genuinely distant points that happen to be
-    hex-adjacent. `min_excursion_points` guards against pruning ordinary
-    fine-raster zigzag roughness that was never a real excursion at
-    all -- two *consecutive* points on a slowly curving coast are always
-    "close," which isn't what this is looking for."""
-    if not segments:
-        return segments
-    hex_size = board.hex_pixel_size
-    if snap_radius is None:
-        snap_radius = hex_size * 0.6
-
-    adjacency: dict[Point, list[Point]] = {}
-    for p1, p2 in segments:
-        adjacency.setdefault(p1, []).append(p2)
-        adjacency.setdefault(p2, []).append(p1)
-
-    def is_land(point: Point) -> bool:
-        tile = board.tiles.get(pixel_to_axial(point[0], point[1], hex_size))
-        return tile is not None and tile.terrain == TerrainType.LAND
-
-    visited_points: set[Point] = set()
-    result: list[Segment] = []
-
-    for seed_point in list(adjacency):
-        if seed_point in visited_points:
-            continue
-        component_points: set[Point] = set()
-        stack = [seed_point]
-        while stack:
-            point = stack.pop()
-            if point in component_points:
-                continue
-            component_points.add(point)
-            stack.extend(n for n in adjacency[point] if n not in component_points)
-        visited_points |= component_points
-
-        # Order the component into a walk: start at a degree-1 endpoint
-        # (an open path reaching the raster boundary) if one exists,
-        # otherwise an arbitrary point on a closed loop.
-        start = next((p for p in component_points if len(adjacency[p]) == 1), next(iter(component_points)))
-        is_open = len(adjacency[start]) == 1
-        ordered = [start]
-        prev: Point | None = None
-        current = start
-        while True:
-            candidates = [n for n in adjacency[current] if n != prev]
-            if not candidates:
-                break
-            nxt = candidates[0]
-            if nxt == start:
-                break  # closed the loop
-            ordered.append(nxt)
-            prev, current = current, nxt
-            if len(ordered) > len(component_points):
-                break  # safety valve against a malformed graph
-
-        best: tuple[int, int] | None = None
-        for i in range(len(ordered)):
-            for j in range(len(ordered) - 1, i + min_excursion_points - 1, -1):
-                if _pixel_distance(ordered[i], ordered[j]) > snap_radius:
-                    continue
-                if any(is_land(p) for p in ordered[i + 1 : j]):
-                    continue
-                if best is None or (j - i) > (best[1] - best[0]):
-                    best = (i, j)
-                break  # largest valid j for this i -- no need to check smaller ones
-        if best is not None:
-            i, j = best
-            ordered = ordered[: i + 1] + ordered[j:]
-
-        result.extend(zip(ordered, ordered[1:]))
-        if not is_open and ordered[-1] != ordered[0]:
-            result.append((ordered[-1], ordered[0]))
-
-    return result
 
 
 def largest_sea_component(board: Board) -> set[AxialCoord]:

@@ -22,7 +22,7 @@ function resizeCanvasToWindow() {
 
 // Runs map generation in a Web Worker (see map_worker.js) so its own
 // retry loop -- sometimes several seconds -- doesn't freeze this tab.
-// Resolves to the {board, ships, next_ship_id} payload
+// Resolves to the {board, ships, next_ship_id, next_display_number} payload
 // tla.web_bridge.new_game_payload produces.
 function generateMapInWorker(configData, seed) {
   return new Promise((resolve, reject) => {

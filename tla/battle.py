@@ -138,6 +138,8 @@ def resolve_round(attacker: Ship, defender: Ship, game_state: GameState) -> Roun
             defender_id=defender.id,
             defender_kind=defender.kind,
             defender_owner=defender.owner,
+            attacker_display_number=attacker.display_number,
+            defender_display_number=defender.display_number,
             battle_hex=battle_hex,
             damage_to_defender=damage_to_defender,
             damage_to_attacker=damage_to_attacker,

@@ -1,7 +1,7 @@
 // Web Worker: runs tla.game_state.new_game (its own retry loop is the
 // slow part of starting a game, sometimes several seconds) off the main
 // thread, so the page stays interactive while a map generates. Posts
-// back the exact {board, ships, next_ship_id} shape
+// back the exact {board, ships, next_ship_id, next_display_number} shape
 // tla.web_bridge.new_game_payload produces; the main thread rebuilds an
 // equivalent live GameState from that JSON via
 // engine.js's newGameFromPayload/tla.web_bridge.game_state_from_dict --

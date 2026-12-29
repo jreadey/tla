@@ -10,10 +10,15 @@
   #status {
     position: fixed;
     top: 8px;
-    left: 10px;
+    left: 0;
+    width: 100%;
+    text-align: center;
     color: #fff;
     font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     z-index: 1;
+    /* Plain read-only text, now spanning the full width -- never steal a
+       click/tap meant for a board hex underneath it. */
+    pointer-events: none;
   }
   canvas {
     display: block;
