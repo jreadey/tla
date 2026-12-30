@@ -13,6 +13,7 @@
 // functions, same shapes they already consume from a live engine snapshot.
 
 import { createCamera, drawBoard, drawShips } from "./render.js";
+import { buttonBarIndexAt, drawButtonBar } from "./hud.js";
 
 const SUPABASE_JS_CDN_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 
@@ -30,6 +31,23 @@ export async function fetchInitialRecord(url, anonKey, gameId) {
   const rows = await res.json();
   if (rows.length === 0) throw new Error(`No game found with id ${gameId}`);
   return rows[0].payload;
+}
+
+// Every record Supabase has for this game, in the order they actually
+// happened (`seq` ascending) -- the "initial" record (board/starting
+// ships) first, then one "half_turn"/"final" record per move. See
+// startReplay below, the only caller: unlike fetchInitialRecord (one row,
+// for rebuilding a live GameState to actually play from), this wants the
+// whole history at once, to step back and forth through after the fact.
+export async function fetchGameRecords(url, anonKey, gameId) {
+  const endpoint = `${url}/rest/v1/tla_events?game_id=eq.${gameId}&select=payload&order=seq.asc`;
+  const res = await fetch(endpoint, {
+    headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` },
+  });
+  if (!res.ok) throw new Error(`Failed to fetch game ${gameId}: HTTP ${res.status}`);
+  const rows = await res.json();
+  if (rows.length === 0) throw new Error(`No game found with id ${gameId}`);
+  return rows.map((r) => r.payload);
 }
 
 // Realtime needs the full websocket/Phoenix-channel client -- not worth
@@ -117,4 +135,109 @@ export async function startSpectating(canvas, statusEl, { url, anonKey, gameId, 
   });
 
   window.addEventListener("beforeunload", unsubscribe, { once: true });
+}
+
+const REPLAY_PLAY_INTERVAL_MS = 900;
+
+// A finished game's full history, fetched once (see fetchGameRecords) and
+// stepped through locally -- no live subscription, since there's nothing
+// left to arrive. Index 0 is the "initial" record's own starting
+// board/fleet; index i>0 is the board/fleet exactly as it stood right
+// after that i'th half_turn/final record. Only reachable when the game
+// that just ended had a Supabase sink configured (see web/js/game.js's
+// own "Review Game" button) -- this never runs for a deployment with no
+// Supabase config, or a game that wasn't being recorded.
+export async function startReplay(canvas, statusEl, { url, anonKey, gameId, playerNames }) {
+  const labels = playerNames ?? DEFAULT_PLAYER_LABELS;
+  const ctx = canvas.getContext("2d");
+  statusEl.textContent = `Loading game ${gameId}...`;
+
+  const records = await fetchGameRecords(url, anonKey, gameId);
+  const initial = records[0];
+  const hexSize = initial.board.hex_pixel_size;
+  const camera = createCamera(canvas, initial.board.tiles, hexSize);
+
+  let index = 0;
+  let playTimer = null;
+  let lastMouse = null;
+
+  function stepLabel() {
+    if (index === 0) return "Start";
+    const record = records[index];
+    if (record.type === "final") {
+      const label = record.winner != null ? (labels[record.winner] ?? record.winner) : null;
+      return label ? `${label} wins! (Turn ${record.turn_number})` : `Game over (Turn ${record.turn_number})`;
+    }
+    const label = labels[record.player] ?? record.player;
+    return `Turn ${record.turn_number} -- after ${label}'s move`;
+  }
+
+  function buttons() {
+    return [
+      { label: "|< Start", onPress: () => goTo(0), disabled: index === 0 },
+      { label: "< Prev", onPress: () => goTo(index - 1), disabled: index === 0 },
+      playTimer
+        ? { label: "Pause", onPress: pause }
+        : { label: "Play >", onPress: play, disabled: index >= records.length - 1 },
+      { label: "Next >", onPress: () => goTo(index + 1), disabled: index >= records.length - 1 },
+    ];
+  }
+
+  function redraw() {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const ships = index === 0 ? initial.ships : records[index].ships;
+    const ports = index === 0 ? portsFromBoard(initial.board) : portsFromRecord(records[index]);
+    drawBoard(ctx, camera, initial.board, ports, hexSize);
+    drawShips(ctx, camera, ships, hexSize);
+    const barButtons = buttons();
+    const hoveredIndex = lastMouse ? buttonBarIndexAt(canvas, barButtons, 0, lastMouse.x, lastMouse.y) : -1;
+    drawButtonBar(ctx, canvas, barButtons, { hoveredIndex });
+    statusEl.textContent = `${stepLabel()}    (step ${index + 1} of ${records.length})`;
+  }
+
+  function goTo(nextIndex) {
+    index = Math.max(0, Math.min(records.length - 1, nextIndex));
+    redraw();
+  }
+
+  function play() {
+    if (playTimer) return;
+    playTimer = setInterval(() => {
+      if (index >= records.length - 1) {
+        pause();
+        return;
+      }
+      index += 1;
+      redraw();
+    }, REPLAY_PLAY_INTERVAL_MS);
+    redraw();
+  }
+
+  function pause() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    redraw();
+  }
+
+  canvas.addEventListener("pointerdown", (e) => {
+    const barButtons = buttons();
+    const idx = buttonBarIndexAt(canvas, barButtons, 0, e.offsetX, e.offsetY);
+    if (idx >= 0) barButtons[idx].onPress();
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    lastMouse = { x: e.offsetX, y: e.offsetY };
+    redraw();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowLeft") goTo(index - 1);
+    else if (e.key === "ArrowRight") goTo(index + 1);
+    else if (e.key === " ") {
+      e.preventDefault();
+      playTimer ? pause() : play();
+    }
+  });
+
+  redraw();
 }

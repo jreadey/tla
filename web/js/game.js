@@ -908,7 +908,24 @@ export function startGame(
   // turn in progress, or the game already has a winner) -- empty-handed
   // waiting has nothing a button would do.
   function buttonBarSpec() {
-    if (snap.turn.winner != null) return [];
+    if (snap.turn.winner != null) {
+      // Only offered when this game was actually being recorded to
+      // Supabase (see spectate.js's own startReplay) -- finalRecordWritten
+      // additionally means the game-over record itself has at least been
+      // sent, not just that a sink exists, so the replay this opens
+      // always has the whole game to show.
+      if (supabaseSink && finalRecordWritten) {
+        return [
+          {
+            label: "Review Game",
+            onPress: () => {
+              location.href = `${location.origin}${location.pathname}?game=${supabaseSink.gameId}&replay=1`;
+            },
+          },
+        ];
+      }
+      return [];
+    }
     if (introOpen) {
       return [{ label: "Begin", onPress: () => { introOpen = false; redraw(); } }];
     }

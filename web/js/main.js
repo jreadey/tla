@@ -1,6 +1,6 @@
 import { bootEngine, newGameFromPayload, newGameFromInitialRecord } from "./engine.js";
 import { startGame } from "./game.js";
-import { startSpectating, fetchInitialRecord } from "./spectate.js";
+import { startSpectating, startReplay, fetchInitialRecord } from "./spectate.js";
 import { SupabaseSink, pseudoUserId } from "./supabase_sink.js";
 
 const STATUS_EL = document.getElementById("status");
@@ -165,6 +165,19 @@ async function main() {
   const playerAName = params.get("playerAName");
   const playerBName = params.get("playerBName");
   const playerNames = playerAName && playerBName ? { 1: playerAName, 2: playerBName } : undefined;
+  const isReplay = params.get("replay") === "1";
+
+  if (gameId && isReplay) {
+    // ?game=<id>&replay=1 -- step back and forth through a *finished*
+    // game's full recorded history (see game.js's own "Review Game"
+    // button, the only real source of this link) rather than either
+    // starting a new game or live-spectating an in-progress one.
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      throw new Error("Replay needs Supabase configured on this deployment (see supabase_config.js)");
+    }
+    await startReplay(CANVAS, STATUS_EL, { url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, gameId, playerNames });
+    return;
+  }
 
   if (gameId && !seat) {
     // ?game=<id> alone -- watch an in-progress game from another tab,
